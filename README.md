@@ -6,14 +6,14 @@
 
 ## 客户端下载与安装（Ubuntu 22.04+ / Debian amd64 · X11）
 
-- **最新 `.deb` 安装包下载**：[**`remote-link_0.1.0-20261129.3_amd64.deb`**](https://github.com/mesh-pch/remote_link/raw/main/releases/remote-link_0.1.0-20261129.3_amd64.deb)（约 115 MB）
-- **SHA-256 校验文件**：[`remote-link_0.1.0-20261129.3_amd64.deb.sha256`](https://github.com/mesh-pch/remote_link/raw/main/releases/remote-link_0.1.0-20261129.3_amd64.deb.sha256)
+- **最新 `.deb` 安装包下载**：[**`remote-link_0.1.0-20261129.3_amd64.deb`**](https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261129.3/remote-link_0.1.0-20261129.3_amd64.deb)（约 115 MB）
+- **SHA-256 校验文件**：[`remote-link_0.1.0-20261129.3_amd64.deb.sha256`](https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261129.3/remote-link_0.1.0-20261129.3_amd64.deb.sha256)
 - **全部发行版列表**：[GitHub Releases](https://github.com/mesh-pch/remote_link/releases)
 
 ### 终端一键下载、校验并安装
 
 ```bash
-curl -fLO https://github.com/mesh-pch/remote_link/raw/main/releases/remote-link_0.1.0-20261129.3_amd64.deb
+curl -fLO https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261129.3/remote-link_0.1.0-20261129.3_amd64.deb
 echo "d568c681b81ab7e4cd5dabcce178ad06862a7843c887fbc33cc454ae5ea62953  remote-link_0.1.0-20261129.3_amd64.deb" | sha256sum -c -
 sudo dpkg -i remote-link_0.1.0-20261129.3_amd64.deb
 ```
