@@ -1,0 +1,25 @@
+Remote Link Linux capture component
+
+This component is licensed under GNU AGPL version 3. See LICENSE.
+The frame-change comparison in src/lib.rs is adapted from RustDesk:
+  https://github.com/rustdesk/rustdesk
+  commit a7f2260203befb7e9c70b585219f0f0b5ca57703
+  libs/scrap/src/common/mod.rs, would_block_if_equal
+Original project contributors: RustDesk contributors; scrap originated with
+Ram <quadrupleslap@gmail.com> (https://github.com/quadrupleslap/scrap).
+
+The X11 capture path follows RustDesk's root-display capture and frame-change
+model, but uses checked x11rb replies and owned byte buffers rather than its
+raw XCB pointers and SysV shared-memory implementation. The RFB transport,
+bounds checks, Unix peer checks and session cleanup are Remote Link code.
+This is not the RustDesk application and is not endorsed by RustDesk.
+
+The bounded non-blocking input scheduler in src/input.rs and src/x11.rs is
+Remote Link code. Its X11 key timing is informed by RustDesk's enigo Linux
+implementation (libs/enigo/src/linux/xdo.rs, 12ms default input interval, at
+the commit above). No user input-method configuration is changed.
+
+Bundled binary distributions must retain this notice and the license, and
+provide the corresponding source of this component as required by AGPL.
+Packaging binaries does not imply a closed-source product. A complete
+distribution licensing/source-offer audit is still required before release.

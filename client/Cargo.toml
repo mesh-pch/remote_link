@@ -1,0 +1,27 @@
+[workspace]
+members = ["sdk", "desktop", "capture", "protocol"]
+resolver = "2"
+
+# Shipping binaries do not contain DWARF/PDB or ordinary symbol tables.
+# This reduces disclosure, not a promise that reverse engineering is impossible.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 0
+strip = "symbols"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+remote-link-protocol = { path = "protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rpassword = "7"
+getrandom = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
