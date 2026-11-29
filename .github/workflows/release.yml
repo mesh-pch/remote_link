@@ -1,0 +1,44 @@
+name: Publish Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with LFS
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          fetch-depth: 0
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v0.1.0-20261129.3"
+          DEB="releases/remote-link_0.1.0-20261129.3_amd64.deb"
+          SHA="releases/remote-link_0.1.0-20261129.3_amd64.deb.sha256"
+          (cd releases && sha256sum -c "remote-link_0.1.0-20261129.3_amd64.deb.sha256")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$DEB" "$SHA" \
+              --target main \
+              --title "Remote Link v0.1.0-20261129.3" \
+              --notes-file releases/release-notes.md
+          fi
