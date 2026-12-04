@@ -78,6 +78,13 @@ def control(value):
     return result
 
 
+def incoming_desktop_ready(agent):
+    if agent.desktop_clients.available():
+        return True
+    desktop_ok = getattr(agent, "desktop_available", None)
+    return bool(getattr(agent, "auto_token", None) and callable(desktop_ok) and desktop_ok())
+
+
 def reachable_description(sdp, physical_network=None):
     """Prune off-LAN private host candidates AFTER signature verification.
 
@@ -215,7 +222,7 @@ class Bridge:
             if not grant["incoming"] or grant["mode"] != self.link.mode or grant["device_key"] != self.link.peer_key:
                 raise ValueError("连接授权已撤销")
             agent = self.link.engine.agent
-            if self.link.mode in DESKTOP_MODES and not agent.desktop_clients.available():
+            if self.link.mode in DESKTOP_MODES and not incoming_desktop_ready(agent):
                 raise ValueError('被控端客户端已关闭')
             if self.link.mode == "lan":
                 host, port = destination(message.get("host"), message.get("port"), grant["networks"], agent.excluded)
@@ -438,7 +445,9 @@ class Link:
                         self.clock() - self.ready_at >= DESKTOP_START_TIMEOUT:
                     await self.close('desktop_start_timeout')
                     return
-                if self.mode in DESKTOP_MODES and not self.engine.agent.desktop_clients.available():
+                if self.mode in DESKTOP_MODES and not (
+                        incoming_desktop_ready(self.engine.agent) if self.incoming else
+                        (self.desktop_started or self.engine.agent.desktop_clients.available())):
                     await self.close('local_gui_missing')
                     return
                 if self.marker.readyState != 'open':
@@ -626,7 +635,9 @@ class Engine:
         while not self.agent.closed.is_set():
             if not self.agent.desktop_clients.available():
                 self.agent.desktop_generation += 1
-                await self.end_desktops('all', reason='local_gui_missing')
+                await self.end_desktops('outgoing', reason='local_gui_missing')
+                if not incoming_desktop_ready(self.agent):
+                    await self.end_desktops('incoming', reason='local_gui_missing')
             callback = getattr(self.agent, 'authorization_renewed', None)
             if callback is not None:
                 for link in list(self.links.values()):
@@ -718,7 +729,9 @@ class Engine:
                 for lease, link in list(self.links.items()):
                     if lease not in active:
                         await link.close('coordinator_revoked')
-                    elif link.mode in DESKTOP_MODES and not self.agent.desktop_clients.available():
+                    elif link.mode in DESKTOP_MODES and not (
+                            incoming_desktop_ready(self.agent) if link.incoming else
+                            self.agent.desktop_clients.available()):
                         await link.close('local_gui_missing')
                     elif not link.ready.is_set() and time.monotonic() - link.created > 35:
                         await link.close('connect_timeout')

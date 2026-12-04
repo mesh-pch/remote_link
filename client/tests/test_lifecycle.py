@@ -330,6 +330,20 @@ class AgentCleanupTests(unittest.TestCase):
         with self.assertRaises(Denied):
             agent.end_desktops(agent.auto_token, 'all', '../../another-session')
 
+    def test_closing_main_window_ends_outgoing_only_preserving_unattended_incoming(self):
+        from p2p import incoming_desktop_ready
+        agent = self.agent()
+        cid = 'c' * 32
+        agent.desktop_clients.touch(cid)
+        agent.desktop_available = lambda: True
+        agent.p2p.end_desktops.return_value = 'unit-outgoing-close'
+        agent.desktop_client_close(agent.auto_token, cid)
+        agent.p2p.end_desktops.assert_called_once_with('outgoing')
+        self.assertFalse(agent.desktop_clients.available())
+        self.assertTrue(incoming_desktop_ready(agent))
+        agent.auto_token = None
+        self.assertFalse(incoming_desktop_ready(agent))
+
     def test_resource_lists_sockets_viewer_and_grants_are_reclaimed_idempotently(self):
         agent = self.agent()
         stream, process, server = Mock(), Mock(), Mock()

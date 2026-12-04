@@ -469,7 +469,7 @@ class Agent:
         self.local_account(token)
         if self.desktop_clients.close(client_id):
             self.desktop_generation += 1
-            self.p2p.run(self.p2p.end_desktops('all'), 7)
+            self.p2p.run(self.p2p.end_desktops('outgoing'), 7)
         return {'ok': True}
 
     def proxy(self, grant, address=None):
