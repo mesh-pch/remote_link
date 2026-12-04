@@ -6,16 +6,16 @@
 
 ## 客户端下载与安装（Ubuntu 22.04+ / Debian amd64 · X11）
 
-- **最新 `.deb` 安装包下载**：[**`remote-link_0.1.0-20261129.3_amd64.deb`**](https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261129.3/remote-link_0.1.0-20261129.3_amd64.deb)（约 115 MB）
-- **SHA-256 校验文件**：[`remote-link_0.1.0-20261129.3_amd64.deb.sha256`](https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261129.3/remote-link_0.1.0-20261129.3_amd64.deb.sha256)
+- **最新 `.deb` 安装包下载**：[**`remote-link_0.1.0-20261130.1_amd64.deb`**](https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261130.1/remote-link_0.1.0-20261130.1_amd64.deb)（约 107 MB）
+- **SHA-256 校验文件**：[`remote-link_0.1.0-20261130.1_amd64.deb.sha256`](https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261130.1/remote-link_0.1.0-20261130.1_amd64.deb.sha256)
 - **全部发行版列表**：[GitHub Releases](https://github.com/mesh-pch/remote_link/releases)
 
 ### 终端一键下载、校验并安装
 
 ```bash
-curl -fLO https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261129.3/remote-link_0.1.0-20261129.3_amd64.deb
-echo "d568c681b81ab7e4cd5dabcce178ad06862a7843c887fbc33cc454ae5ea62953  remote-link_0.1.0-20261129.3_amd64.deb" | sha256sum -c -
-sudo dpkg -i remote-link_0.1.0-20261129.3_amd64.deb
+curl -fLO https://github.com/mesh-pch/remote_link/releases/download/v0.1.0-20261130.1/remote-link_0.1.0-20261130.1_amd64.deb
+echo "045b777b157873f395f45ff4faf364ae5c10ecacc3c8e6fa07b89755551094e6  remote-link_0.1.0-20261130.1_amd64.deb" | sha256sum -c -
+sudo dpkg -i remote-link_0.1.0-20261130.1_amd64.deb
 ```
 
 安装完成后，在系统应用菜单点击 **Remote Link**（或终端执行 `/usr/bin/remote-link`）即可启动。安装包自带完整运行时与图形依赖，无需在目标电脑安装 Python 或 Rust；首次启动时会在当前用户私密目录本地生成独立 Ed25519 设备私钥与 9 位设备 ID。
