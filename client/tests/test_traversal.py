@@ -1,5 +1,11 @@
 import unittest
-from p2p import traversal_description, reachable_description
+from p2p import (
+    IcePacingGate,
+    answer_pacing_delay,
+    reachable_description,
+    sdp_nat_remapped,
+    traversal_description,
+)
 
 
 class TraversalTests(unittest.TestCase):
@@ -51,6 +57,62 @@ class TraversalTests(unittest.TestCase):
         self.assertIn('typ srflx', result)
         private_only = self.SDP.split('a=candidate:map')[0] + 'a=end-of-candidates\r\n'
         self.assertEqual(reachable_description(private_only, other), private_only)
+
+    def test_nat_remapped_detection_and_answer_pacing_delay(self):
+        preserved = self.SDP.replace('10001 typ srflx raddr 192.168.1.2 rport 40000',
+                                     '40000 typ srflx raddr 192.168.1.2 rport 40000')
+        self.assertTrue(sdp_nat_remapped(self.SDP))
+        self.assertFalse(sdp_nat_remapped(preserved))
+        self.assertFalse(sdp_nat_remapped('v=0\r\na=candidate:base 1 udp 1000 192.168.1.2 40000 typ host\r\n'))
+        # Cone Answerer + remapping Offerer: wait for Offerer to open outbound pinhole first
+        self.assertGreater(answer_pacing_delay(preserved, self.SDP), 1.0)
+        # Remapping Answerer + Cone Offerer: Answerer must send immediately to open its own pinhole
+        self.assertEqual(answer_pacing_delay(self.SDP, preserved), 0.0)
+        # Both remapping: short alignment window
+        self.assertGreater(answer_pacing_delay(self.SDP, self.SDP), 0.0)
+        # Same-LAN / no srflx: no delay
+        self.assertEqual(answer_pacing_delay(preserved, preserved), 0.0)
+
+    def test_ice_pacing_gate_holds_wan_only_and_flushes_on_first_inbound(self):
+        sent = []
+        received = []
+
+        class FakeTransport:
+            def sendto(self, data, addr=None):
+                sent.append((data, addr))
+            def is_closing(self):
+                return False
+
+        class FakeProtocol:
+            def datagram_received(self, data, source):
+                received.append((data, source))
+
+        gate = IcePacingGate(stun_host='203.0.113.10')
+        tr, pr = FakeTransport(), FakeProtocol()
+        gate.attach(tr, pr)
+
+        # STUN server and private LAN packets pass immediately
+        tr.sendto(b'stun', ('203.0.113.10', 34780))
+        tr.sendto(b'lan', ('192.168.1.2', 40000))
+        self.assertEqual(len(sent), 2)
+
+        # WAN peer probes are held while gate is closed (93.184.216.34 = example.com)
+        tr.sendto(b'probe1', ('93.184.216.34', 7679))
+        tr.sendto(b'probe2', ('93.184.216.34', 7681))
+        self.assertEqual(len(sent), 2)
+
+        # STUN reply does NOT prematurely release the gate
+        pr.datagram_received(b'stun_resp', ('203.0.113.10', 34780))
+        self.assertFalse(gate.released)
+        self.assertEqual(len(sent), 2)
+
+        # First inbound peer datagram immediately releases and flushes queued WAN probes
+        pr.datagram_received(b'peer_check', ('93.184.216.34', 7679))
+        self.assertTrue(gate.released)
+        self.assertEqual(len(sent), 4)
+        self.assertEqual(sent[2], (b'probe1', ('93.184.216.34', 7679)))
+        self.assertEqual(sent[3], (b'probe2', ('93.184.216.34', 7681)))
+        self.assertEqual(len(received), 2)
 
 
 if __name__ == '__main__':

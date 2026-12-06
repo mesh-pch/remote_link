@@ -7,6 +7,7 @@ bounded credit/backpressure. Lab host-candidate success is not a NAT test.
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import ipaddress
 import json
 import secrets
@@ -23,6 +24,127 @@ CHUNK = 16384
 WINDOW = 262144
 MAX_STREAMS = 32
 PROTOCOL = "remote-link/tcp-v1"
+_ICE_PACING_GATE = contextvars.ContextVar('_rl_ice_pacing_gate', default=None)
+
+
+def sdp_nat_remapped(sdp):
+    """Return True when an SDP's IPv4 UDP srflx candidate shows NAT port rewriting (port != rport)."""
+    for line in (sdp or '').splitlines():
+        fields = line.split()
+        if line.startswith('a=candidate:') and len(fields) >= 12 and \
+                fields[2].lower() == 'udp' and fields[7] == 'srflx':
+            try:
+                pub_port = int(fields[5])
+                rport_idx = fields.index('rport')
+                rport = int(fields[rport_idx + 1])
+                return pub_port != rport
+            except (ValueError, IndexError):
+                continue
+    return False
+
+
+def answer_pacing_delay(local_sdp, remote_sdp):
+    """Return Answerer WAN ICE pacing grace window (seconds) after Answer upload.
+
+    Prevents early-inbound conntrack poisoning on strict port-remapping home/ISP
+    NAT routers where an unsolicited packet arriving before the Offerer opens its
+    outbound pinhole can black-hole the mapped port. The gate still releases
+    immediately upon receiving the Offerer's first UDP datagram.
+    """
+    if ' typ srflx' not in (local_sdp or '') or ' typ srflx' not in (remote_sdp or ''):
+        return 0.0
+    self_remapped = sdp_nat_remapped(local_sdp)
+    peer_remapped = sdp_nat_remapped(remote_sdp)
+    if peer_remapped and not self_remapped:
+        return 1.8
+    if peer_remapped and self_remapped:
+        return 0.25
+    return 0.0
+
+
+class IcePacingGate:
+    """Hold Answerer's WAN peer ICE probes until Answer upload + grace/first inbound."""
+
+    def __init__(self, stun_host=None):
+        self.stun_host = stun_host
+        self.released = False
+        self.closed = False
+        self.transports = []
+        self.pending = {}
+        self.timer = None
+
+    def _should_hold(self, addr):
+        if self.released or self.closed or not isinstance(addr, tuple) or len(addr) < 2:
+            return False
+        host, port = addr[0], addr[1]
+        if host == self.stun_host or port in (3478, 34780):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local)
+
+    def attach(self, transport, protocol):
+        orig_sendto = transport.sendto
+        self.transports.append((transport, orig_sendto))
+
+        def gated_sendto(data, addr=None):
+            if addr is not None and self._should_hold(addr):
+                key = (transport, addr)
+                if key in self.pending or len(self.pending) < 32:
+                    self.pending[key] = bytes(data)
+                return
+            return orig_sendto(data, addr)
+
+        transport.sendto = gated_sendto
+        orig_recv = protocol.datagram_received
+
+        def gated_recv(data, source):
+            if not self.released and not self.closed and isinstance(source, tuple) and len(source) >= 2:
+                host, port = source[0], source[1]
+                if host != self.stun_host and port not in (3478, 34780):
+                    self.release()
+            return orig_recv(data, source)
+
+        protocol.datagram_received = gated_recv
+
+    def release(self):
+        if self.released:
+            return
+        self.released = True
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        queued = list(self.pending.items())
+        self.pending.clear()
+        send_map = {t: fn for t, fn in self.transports}
+        for transport, orig_sendto in self.transports:
+            transport.sendto = orig_sendto
+        if self.closed:
+            return
+        for (transport, addr), data in queued:
+            if not transport.is_closing():
+                with contextlib.suppress(OSError):
+                    send_map[transport](data, addr)
+
+    def schedule_release(self, delay):
+        if self.released or self.closed:
+            return
+        if delay <= 0:
+            self.release()
+            return
+        self.timer = asyncio.get_running_loop().call_later(delay, self.release)
+
+    def close(self):
+        self.closed = True
+        self.released = True
+        self.pending.clear()
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        for transport, orig_sendto in self.transports:
+            transport.sendto = orig_sendto
 
 
 def traversal_description(sdp, window=0):
@@ -358,6 +480,7 @@ class Link:
         self.ready_at = None
         self.desktop_started = False
         self.watchdog = None
+        self._pacing_gate = None
         self.heartbeat = Heartbeat()
         self.marker_window, self.marker_messages = self.clock(), 0
         self.marker = self.pc.createDataChannel("rl-ready", negotiated=True, id=0, protocol=PROTOCOL)
@@ -471,12 +594,34 @@ class Link:
         from aiortc import RTCSessionDescription
         verify_description(description, self.peer_key, self.lease, "offer")
         sdp = reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None))
-        await self.pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
-        await self.pc.setLocalDescription(await self.pc.createAnswer())
-        sdp = traversal_description(self.pc.localDescription.sdp,
-                                    getattr(self.engine.agent, 'nat_prediction_window', 0))
-        await asyncio.to_thread(self.engine.agent.rpc, "signal", lease=self.lease,
-                                description=self.engine.agent.device.sign(self.lease, "answer", sdp))
+        gate = None
+        if sdp_nat_remapped(sdp):
+            stun_host = getattr(getattr(self.engine.agent, 'transport', None), 'server_ip', None)
+            gate = IcePacingGate(stun_host=stun_host)
+            self._pacing_gate = gate
+        token = _ICE_PACING_GATE.set(gate) if gate is not None else None
+        try:
+            await self.pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+            await self.pc.setLocalDescription(await self.pc.createAnswer())
+        except BaseException:
+            if gate is not None:
+                gate.close()
+            raise
+        finally:
+            if token is not None:
+                _ICE_PACING_GATE.reset(token)
+        local_sdp = self.pc.localDescription.sdp
+        answer_sdp = traversal_description(local_sdp,
+                                           getattr(self.engine.agent, 'nat_prediction_window', 0))
+        try:
+            await asyncio.to_thread(self.engine.agent.rpc, "signal", lease=self.lease,
+                                    description=self.engine.agent.device.sign(self.lease, "answer", answer_sdp))
+        except BaseException:
+            if gate is not None:
+                gate.close()
+            raise
+        if gate is not None:
+            gate.schedule_release(answer_pacing_delay(local_sdp, sdp))
 
     async def remote_answer(self, description):
         from aiortc import RTCSessionDescription
@@ -551,6 +696,9 @@ class Link:
         self.engine.retire(self.lease)
         if self.watchdog is not None and self.watchdog is not asyncio.current_task():
             self.watchdog.cancel()
+        gate = getattr(self, '_pacing_gate', None)
+        if gate is not None:
+            gate.close()
         if self.marker.readyState == 'open':
             with contextlib.suppress(Exception):
                 self.marker.send(json.dumps({'op': 'end'}))
@@ -620,6 +768,9 @@ class Engine:
                             original(data, source)
                         protocol.datagram_received = observed
                         protocol._rl_diagnostics = counts
+                    gate = _ICE_PACING_GATE.get()
+                    if gate is not None:
+                        gate.attach(transport, protocol)
                     return transport, protocol
                 except BaseException:
                     bound.close()
@@ -783,7 +934,9 @@ class Engine:
                         reason = ('coordinator_denied_' + str(error.status)) if isinstance(error, Denied) else \
                             ('grant_expired' if transient else 'invalid_authorization')
                         await link.close(reason)
-            await asyncio.sleep(1)
+            connecting = bool(self.pending) or any(
+                not link.ready.is_set() and not link.closed for link in self.links.values())
+            await asyncio.sleep(0.15 if connecting else 1)
 
     async def start(self, lease, desktop_generation=None, cancelled=None):
         if desktop_generation is None:
