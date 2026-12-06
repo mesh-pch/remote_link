@@ -30,15 +30,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="v0.1.0-20261130.1"
-          DEB="releases/remote-link_0.1.0-20261130.1_amd64.deb"
-          SHA="releases/remote-link_0.1.0-20261130.1_amd64.deb.sha256"
-          (cd releases && sha256sum -c "remote-link_0.1.0-20261130.1_amd64.deb.sha256")
+          TAG="v0.1.0-20261206.1"
+          DEB="releases/remote-link_0.1.0-20261206.1_amd64.deb"
+          SHA="releases/remote-link_0.1.0-20261206.1_amd64.deb.sha256"
+          (cd releases && sha256sum -c "remote-link_0.1.0-20261206.1_amd64.deb.sha256")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DEB" "$SHA" --clobber
           else
             gh release create "$TAG" "$DEB" "$SHA" \
               --target main \
-              --title "Remote Link v0.1.0-20261130.1" \
+              --title "Remote Link v0.1.0-20261206.1" \
               --notes-file releases/release-notes.md
           fi
