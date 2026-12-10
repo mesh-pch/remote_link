@@ -2,6 +2,7 @@ import unittest
 from p2p import (
     IcePacingGate,
     answer_pacing_delay,
+    dense_srflx_description,
     reachable_description,
     sdp_nat_remapped,
     traversal_description,
@@ -20,11 +21,27 @@ class TraversalTests(unittest.TestCase):
         value = traversal_description(self.SDP, 8)
         hints = [line.split() for line in value.splitlines() if line.startswith('a=candidate:mapp')]
         self.assertEqual(len(hints), 8)
-        self.assertEqual([int(row[5]) for row in hints], list(range(10003, 10018, 2)))
+        self.assertEqual([int(row[5]) for row in hints], list(range(10002, 10010)))
         self.assertTrue(all(row[4] == '203.0.113.10' and row[7] == 'srflx' for row in hints))
         self.assertNotIn('relay', value)
         self.assertNotIn(' tcp ', value)
         self.assertLessEqual(value.count('a=candidate:'), 24)
+
+    def test_dense_srflx_fills_missing_odd_ports_for_remapped_peer_only(self):
+        # Simulate an older stride-2 peer advertising 10001, 10003, ..., 10017 (remapped from rport 40000).
+        legacy = self.SDP.replace('a=end-of-candidates', '\r\n'.join(
+            f'a=candidate:mapp{i} 1 udp {900 - 100 * i} 203.0.113.10 {10001 + 2 * i} typ srflx raddr 192.168.1.2 rport 40000'
+            for i in range(1, 9)
+        ) + '\r\na=end-of-candidates')
+        expanded = dense_srflx_description(legacy, 8)
+        ports = sorted(int(line.split()[5]) for line in expanded.splitlines()
+                       if line.startswith('a=candidate:') and ' typ srflx' in line)
+        self.assertEqual(ports, list(range(10001, 10018)))
+        self.assertLessEqual(expanded.count('a=candidate:'), 24)
+        # Port-preserving cone peer (port == rport) is untouched.
+        preserved = self.SDP.replace('10001 typ srflx raddr 192.168.1.2 rport 40000',
+                                     '40000 typ srflx raddr 192.168.1.2 rport 40000')
+        self.assertEqual(dense_srflx_description(preserved, 8), preserved)
 
     def test_out_of_range_window_or_ports_do_not_trigger_unbounded_scanning(self):
         for window in [True, -1, 9, 1000]:

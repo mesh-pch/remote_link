@@ -175,7 +175,7 @@ def traversal_description(sdp, window=0):
                         ipaddress.ip_network('172.16.0.0/12'), ipaddress.ip_network('192.168.0.0/16')]):
                     continue
                 for index in range(1, window + 1):
-                    port = int(fields[5]) + 2 * index
+                    port = int(fields[5]) + index
                     if port > 65535 or generated >= window or len(candidates) + generated >= 24:
                         break
                     hint = fields.copy()
@@ -188,6 +188,69 @@ def traversal_description(sdp, window=0):
                     output.append(' '.join(hint))
                     generated += 1
         output.append(line)
+    return '\r\n'.join(output) + '\r\n'
+
+
+def dense_srflx_description(sdp, extra=8):
+    """Fill missing +1..+16 adjacent ports on a remapped peer's signed public srflx IP.
+
+    Runs strictly AFTER Ed25519 SDP verification. Enables traversing sequential +1
+    symmetric NATs even when the remote peer only advertised stride-2 hints, while
+    staying on the exact signed public IP and within the 24-candidate bound.
+    """
+    if not extra or not sdp_nat_remapped(sdp):
+        return sdp
+    lines = sdp.splitlines()
+    candidates = [line for line in lines if line.startswith('a=candidate:')]
+    if len(candidates) >= 24:
+        return sdp
+    base = None
+    existing = set()
+    for candidate in candidates:
+        fields = candidate.split()
+        if len(fields) < 8 or fields[2].lower() != 'udp' or fields[7] != 'srflx':
+            continue
+        try:
+            address = ipaddress.IPv4Address(fields[4])
+            port = int(fields[5])
+        except ValueError:
+            continue
+        if address.is_loopback or address.is_multicast or address.is_unspecified or address.is_link_local:
+            continue
+        if any(address in block for block in (ipaddress.ip_network('10.0.0.0/8'),
+                ipaddress.ip_network('172.16.0.0/12'), ipaddress.ip_network('192.168.0.0/16'))):
+            continue
+        existing.add((fields[4], port))
+        if base is None:
+            base = (fields, port)
+    if base is None:
+        return sdp
+    base_fields, base_port = base
+    foundation = base_fields[0].removeprefix('a=candidate:')
+    additions = []
+    for offset in range(1, 17):
+        if len(additions) >= extra or len(candidates) + len(additions) >= 24:
+            break
+        port = base_port + offset
+        if port > 65535 or (base_fields[4], port) in existing:
+            continue
+        hint = base_fields.copy()
+        hint[0] = 'a=candidate:' + foundation[:27] + 'r' + str(offset)
+        hint[3] = str(max(1, int(base_fields[3]) - 50 * offset))
+        hint[5] = str(port)
+        additions.append(' '.join(hint))
+        existing.add((base_fields[4], port))
+    if not additions:
+        return sdp
+    output = []
+    inserted = False
+    for line in lines:
+        if line == 'a=end-of-candidates' and not inserted:
+            output.extend(additions)
+            inserted = True
+        output.append(line)
+    if not inserted:
+        output.extend(additions)
     return '\r\n'.join(output) + '\r\n'
 
 
@@ -611,7 +674,9 @@ class Link:
     async def answer(self, description):
         from aiortc import RTCSessionDescription
         verify_description(description, self.peer_key, self.lease, "offer")
-        sdp = reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None))
+        sdp = dense_srflx_description(
+            reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None)),
+            getattr(self.engine.agent, 'nat_prediction_window', 0))
         gate = None
         if sdp_nat_remapped(sdp):
             stun_host = getattr(getattr(self.engine.agent, 'transport', None), 'server_ip', None)
@@ -643,7 +708,9 @@ class Link:
     async def remote_answer(self, description):
         from aiortc import RTCSessionDescription
         verify_description(description, self.peer_key, self.lease, "answer")
-        sdp = reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None))
+        sdp = dense_srflx_description(
+            reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None)),
+            getattr(self.engine.agent, 'nat_prediction_window', 0))
         await self.pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="answer"))
 
     def pair(self):
