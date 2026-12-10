@@ -583,12 +583,30 @@ class Link:
         except Exception:
             await self.close('peer_watch_failed')
 
+    async def _upload_signal(self, kind, sdp):
+        # Signed SDP is deterministic and idempotent on the coordinator; retry
+        # transient cross-border TLS/TCP drops before aborting P2P setup.
+        from wire import Denied
+        description = self.engine.agent.device.sign(self.lease, kind, sdp)
+        for attempt, delay in enumerate((0.4, 0.8, 1.2, None)):
+            if self.closed:
+                raise ConnectionError('远程控制已经结束')
+            try:
+                await asyncio.to_thread(self.engine.agent.rpc, "signal", lease=self.lease,
+                                        description=description)
+                return
+            except Exception as error:
+                transient = isinstance(error, (OSError, TimeoutError, asyncio.TimeoutError)) or \
+                    (isinstance(error, Denied) and error.status >= 500)
+                if not transient or delay is None or self.closed:
+                    raise
+                await asyncio.sleep(delay)
+
     async def offer(self):
         await self.pc.setLocalDescription(await self.pc.createOffer())
         sdp = traversal_description(self.pc.localDescription.sdp,
                                     getattr(self.engine.agent, 'nat_prediction_window', 0))
-        await asyncio.to_thread(self.engine.agent.rpc, "signal", lease=self.lease,
-                                description=self.engine.agent.device.sign(self.lease, "offer", sdp))
+        await self._upload_signal("offer", sdp)
 
     async def answer(self, description):
         from aiortc import RTCSessionDescription
@@ -614,8 +632,7 @@ class Link:
         answer_sdp = traversal_description(local_sdp,
                                            getattr(self.engine.agent, 'nat_prediction_window', 0))
         try:
-            await asyncio.to_thread(self.engine.agent.rpc, "signal", lease=self.lease,
-                                    description=self.engine.agent.device.sign(self.lease, "answer", answer_sdp))
+            await self._upload_signal("answer", answer_sdp)
         except BaseException:
             if gate is not None:
                 gate.close()
@@ -843,9 +860,9 @@ class Engine:
             link = Link(self, info)
             self.links[link.lease] = link
             if link.offerer:
-                await asyncio.wait_for(link.offer(), 15)
+                await asyncio.wait_for(link.offer(), 28)
             else:
-                await asyncio.wait_for(link.answer(info["description"]), 15)
+                await asyncio.wait_for(link.answer(info["description"]), 28)
         except Exception as error:
             self.agent.last_p2p_failure = {'phase': 'answer', 'error_type': type(error).__name__,
                 'connection_state': link.pc.connectionState if link else None,
@@ -861,7 +878,7 @@ class Engine:
             if link.offerer:
                 await link.remote_answer(description)
             else:
-                await asyncio.wait_for(link.answer(description), 15)
+                await asyncio.wait_for(link.answer(description), 28)
         except Exception as error:
             self.agent.last_p2p_failure = {'phase': 'remote_description', 'error_type': type(error).__name__}
             await link.close('invalid_remote_description')
@@ -884,7 +901,7 @@ class Engine:
                             incoming_desktop_ready(self.agent) if link.incoming else
                             self.agent.desktop_clients.available()):
                         await link.close('local_gui_missing')
-                    elif not link.ready.is_set() and time.monotonic() - link.created > 35:
+                    elif not link.ready.is_set() and time.monotonic() - link.created > 45:
                         await link.close('connect_timeout')
                 for info in value["connections"]:
                     lease = info["lease"]
@@ -936,12 +953,22 @@ class Engine:
                         await link.close(reason)
             connecting = bool(self.pending) or any(
                 not link.ready.is_set() and not link.closed for link in self.links.values())
-            await asyncio.sleep(0.15 if connecting else 1)
+            await asyncio.sleep(0.35 if connecting else 1)
 
     async def start(self, lease, desktop_generation=None, cancelled=None):
         if desktop_generation is None:
             desktop_generation = self.agent.desktop_generation
-        info = await asyncio.to_thread(self.agent.rpc, "check", lease=lease)
+        from wire import Denied
+        for delay in (0.4, 0.8, None):
+            try:
+                info = await asyncio.to_thread(self.agent.rpc, "check", lease=lease)
+                break
+            except Exception as error:
+                transient = isinstance(error, (OSError, TimeoutError, asyncio.TimeoutError)) or \
+                    (isinstance(error, Denied) and error.status >= 500)
+                if not transient or delay is None or (cancelled is not None and cancelled.is_set()):
+                    raise
+                await asyncio.sleep(delay)
         if info['mode'] in DESKTOP_MODES and (desktop_generation != self.agent.desktop_generation or
                 cancelled is not None and cancelled.is_set()):
             self.retire(lease)
@@ -952,15 +979,16 @@ class Engine:
         self.links[lease] = link
         try:
             if link.offerer:
-                await asyncio.wait_for(link.offer(), 15)
+                await asyncio.wait_for(link.offer(), 28)
             if link.closed:
                 raise ConnectionError('远程控制已经结束')
-            await asyncio.wait_for(link.ready.wait(), 30)
+            await asyncio.wait_for(link.ready.wait(), 35)
             if link.closed or link.pc.connectionState != "connected" or not link.pair():
                 raise ConnectionError("P2P 直连未建立")
             return link.pair()
-        except BaseException:
-            self.agent.last_p2p_failure = {'connection_state': link.pc.connectionState,
+        except BaseException as error:
+            self.agent.last_p2p_failure = {'error_type': type(error).__name__,
+                'connection_state': link.pc.connectionState,
                 'ice_state': link.pc.iceConnectionState, 'pair': link.pair(),
                 'local_candidates': [line for line in (link.pc.localDescription.sdp.splitlines()
                     if link.pc.localDescription else []) if line.startswith('a=candidate:')],

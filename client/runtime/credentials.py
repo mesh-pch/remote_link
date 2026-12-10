@@ -100,9 +100,19 @@ class DeviceCredentials:
         return self.response(node)
 
 
+def monotonic_clock():
+    """Suspend-aware monotonic clock (CLOCK_BOOTTIME on Linux) so sleep never freezes expiry."""
+    if hasattr(time, 'CLOCK_BOOTTIME'):
+        try:
+            return time.clock_gettime(time.CLOCK_BOOTTIME)
+        except OSError:
+            pass
+    return time.monotonic()
+
+
 class ClientCredentials:
     """Atomic token handover, separate from account binding and the ICE link."""
-    def __init__(self, device, clock=time.monotonic):
+    def __init__(self, device, clock=monotonic_clock):
         self.device, self.clock = device, clock
         self.lock = threading.RLock()
         self.token, self.epoch = None, 0

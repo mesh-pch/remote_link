@@ -114,6 +114,69 @@ class TraversalTests(unittest.TestCase):
         self.assertEqual(sent[3], (b'probe2', ('93.184.216.34', 7681)))
         self.assertEqual(len(received), 2)
 
+    def test_signal_upload_retries_transient_errors_with_identical_signed_description(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from p2p import Link
+
+        signs = []
+        calls = []
+
+        class FakeDevice:
+            def sign(self, lease, kind, sdp):
+                desc = {'lease': lease, 'kind': kind, 'sdp': sdp, 'sig': 'deadbeef'}
+                signs.append(desc)
+                return desc
+
+        def fake_rpc(op, **kwargs):
+            calls.append((op, kwargs))
+            if len(calls) == 1:
+                raise TimeoutError('cross-border timeout')
+            if len(calls) == 2:
+                raise OSError('reset by peer')
+            return {'ok': True}
+
+        link = Link.__new__(Link)
+        link.lease = 'a' * 64
+        link.closed = False
+        link.engine = SimpleNamespace(agent=SimpleNamespace(device=FakeDevice(), rpc=fake_rpc))
+
+        async def fast_sleep(_delay):
+            return None
+
+        with patch('p2p.asyncio.sleep', side_effect=fast_sleep):
+            asyncio.run(link._upload_signal('offer', 'v=0\r\n'))
+
+        self.assertEqual(len(signs), 1)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(c[1]['description'] is signs[0] for c in calls))
+
+    def test_signal_upload_does_not_retry_client_denial(self):
+        import asyncio
+        from types import SimpleNamespace
+        from wire import Denied
+        from p2p import Link
+
+        calls = []
+
+        class FakeDevice:
+            def sign(self, lease, kind, sdp):
+                return {'lease': lease, 'kind': kind, 'sdp': sdp}
+
+        def fake_rpc(op, **kwargs):
+            calls.append(op)
+            raise Denied(403, 'forbidden')
+
+        link = Link.__new__(Link)
+        link.lease = 'b' * 64
+        link.closed = False
+        link.engine = SimpleNamespace(agent=SimpleNamespace(device=FakeDevice(), rpc=fake_rpc))
+
+        with self.assertRaises(Denied):
+            asyncio.run(link._upload_signal('answer', 'v=0\r\n'))
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

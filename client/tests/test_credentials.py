@@ -90,3 +90,14 @@ class CredentialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.client.install({**value, 'valid_for': TTL + 1})
         self.assertEqual((self.client.token, self.client.expires), previous)
+
+    def test_default_clock_uses_boottime_when_available(self):
+        import time
+        from unittest.mock import patch
+        from credentials import monotonic_clock
+        default_client = ClientCredentials(self.identity)
+        self.assertIs(default_client.clock, monotonic_clock)
+        if hasattr(time, 'CLOCK_BOOTTIME'):
+            with patch('credentials.time.clock_gettime', return_value=12345.5) as mock_get:
+                self.assertEqual(monotonic_clock(), 12345.5)
+                mock_get.assert_called_once_with(time.CLOCK_BOOTTIME)

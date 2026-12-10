@@ -24,7 +24,7 @@ class PhysicalTransport:
             raise ValueError('只允许 TCP 或 UDP 测试 socket')
         stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == 'tcp' else socket.SOCK_DGRAM)
         try:
-            stream.settimeout(8)
+            stream.settimeout(12)
             name = self.interface['name'].encode('ascii') + b'\0'
             stream.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name)
             if stream.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 256).rstrip(b'\0') != name[:-1]:
