@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const KEY_INTERVAL: Duration = Duration::from_millis(12);
+pub(crate) const KEY_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_EVENTS: usize = 1024;
 const MAX_BYTES: usize = 512 * 1024;
 

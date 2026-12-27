@@ -150,7 +150,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_peer_timeout_closes_pc_and_resources_once_and_clears_live_state_first(self):
         link = self.link()
-        link.heartbeat.clock = lambda: 110.0
+        link.heartbeat.clock = lambda: 100.0 + HEARTBEAT_TIMEOUT
         await link.watch()
         await link.close()  # duplicate peer end + viewer reaper
         self.assertTrue(link.closed)
@@ -179,7 +179,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         bridge.ready.is_set.return_value = True
         link.bridges.add(bridge)
         self.assertEqual((await Engine.desktop_sessions(engine))[0]['state'], 'active')
-        link.heartbeat.clock = lambda: 110.0
+        link.heartbeat.clock = lambda: 100.0 + HEARTBEAT_TIMEOUT
         self.assertEqual((await Engine.desktop_sessions(engine))[0]['state'], 'connecting')
         link.closed = True
         self.assertEqual(await Engine.desktop_sessions(engine), [])

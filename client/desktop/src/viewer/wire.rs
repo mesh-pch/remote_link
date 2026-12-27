@@ -72,8 +72,15 @@ fn dimensions(width: u16, height: u16) -> io::Result<usize> {
     }
     Ok(count)
 }
+pub struct TilePatch {
+    pub pos: [usize; 2],
+    pub image: ColorImage,
+}
+
 pub struct Frame {
     pub image: ColorImage,
+    pub dirty_tiles: Vec<TilePatch>,
+    pub resized: bool,
     pub cursor: Option<(ColorImage, [u16; 2])>,
     pub cursor_pos: Option<[u16; 2]>,
     pub sequence: u64,
@@ -84,6 +91,8 @@ impl Frame {
         dimensions(width, height)?;
         Ok(Self {
             image: ColorImage::filled([usize::from(width), usize::from(height)], Color32::BLACK),
+            dirty_tiles: Vec::new(),
+            resized: true,
             cursor: None,
             cursor_pos: None,
             sequence: 0,
@@ -211,22 +220,128 @@ fn bgra(bytes: &[u8]) -> Vec<Color32> {
         .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
         .collect()
 }
+fn decode_jpeg_tile(width: u16, height: u16, bytes: Vec<u8>) -> io::Result<Vec<Color32>> {
+    let mut decoder =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(u32::from(width));
+    limits.max_image_height = Some(u32::from(height));
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    decoder.limits(limits);
+    let image = decoder.decode().map_err(|_| invalid())?.into_rgb8();
+    if image.dimensions() != (u32::from(width), u32::from(height)) {
+        return Err(invalid());
+    }
+    Ok(image
+        .pixels()
+        .map(|p| Color32::from_rgb(p[0], p[1], p[2]))
+        .collect())
+}
+
+fn apply_tile(frame: &mut Frame, x: u16, y: u16, width: u16, height: u16, pixels: Vec<Color32>) {
+    let fw = frame.image.size[0];
+    let w = usize::from(width);
+    let h = usize::from(height);
+    for row in 0..h {
+        let start = (usize::from(y) + row) * fw + usize::from(x);
+        let source = row * w;
+        frame.image.pixels[start..start + w].copy_from_slice(&pixels[source..source + w]);
+    }
+    frame.dirty_tiles.push(TilePatch {
+        pos: [usize::from(x), usize::from(y)],
+        image: ColorImage::new([w, h], pixels),
+    });
+}
+
+fn flush_jpeg_batch(
+    frame: &mut Frame,
+    batch: &mut Vec<(u16, u16, u16, u16, Vec<u8>)>,
+) -> io::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let items = std::mem::take(batch);
+    if items.len() <= 4 {
+        for (x, y, width, height, bytes) in items {
+            let pixels = decode_jpeg_tile(width, height, bytes)?;
+            apply_tile(frame, x, y, width, height, pixels);
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(items.len());
+    let chunk_size = items.len().div_ceil(workers);
+    let mut chunks = Vec::with_capacity(workers);
+    let mut iter = items.into_iter();
+    loop {
+        let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    let decoded_chunks: io::Result<Vec<Vec<(u16, u16, u16, u16, Vec<Color32>)>>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || -> io::Result<Vec<(u16, u16, u16, u16, Vec<Color32>)>> {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (x, y, width, height, bytes) in chunk {
+                            let pixels = decode_jpeg_tile(width, height, bytes)?;
+                            out.push((x, y, width, height, pixels));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                results.push(handle.join().map_err(|_| invalid())??);
+            }
+            Ok(results)
+        });
+    for chunk in decoded_chunks? {
+        for (x, y, width, height, pixels) in chunk {
+            apply_tile(frame, x, y, width, height, pixels);
+        }
+    }
+    Ok(())
+}
+
 pub fn read_message(stream: &mut impl Read, frame: &mut Frame) -> io::Result<ServerMessage> {
+    read_message_with_ack(stream, frame, |_| Ok(()))
+}
+
+pub fn read_message_with_ack(
+    stream: &mut impl Read,
+    frame: &mut Frame,
+    mut on_wire_read: impl FnMut([usize; 2]) -> io::Result<()>,
+) -> io::Result<ServerMessage> {
     match exact::<1>(stream)?[0] {
         0 => {
             frame.image_changed = false;
+            frame.dirty_tiles.clear();
+            frame.resized = false;
             exact::<1>(stream)?;
             let count = word(stream)?;
             if count > 8192 {
                 return Err(invalid());
             }
             let mut pixels_processed = 0usize;
+            let mut jpeg_batch: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::new();
             for _ in 0..count {
                 let x = word(stream)?;
                 let y = word(stream)?;
                 let width = word(stream)?;
                 let height = word(stream)?;
                 let encoding = integer(stream)? as i32;
+                if encoding != 7 {
+                    flush_jpeg_batch(frame, &mut jpeg_batch)?;
+                }
                 match encoding {
                     -223 => {
                         let cursor = frame.cursor.take();
@@ -236,6 +351,7 @@ pub fn read_message(stream: &mut impl Read, frame: &mut Frame) -> io::Result<Ser
                         frame.cursor = cursor;
                         frame.cursor_pos = pos;
                         frame.sequence = sequence;
+                        frame.resized = true;
                     }
                     -239 => {
                         if width == 0 || height == 0 {
@@ -282,10 +398,11 @@ pub fn read_message(stream: &mut impl Read, frame: &mut Frame) -> io::Result<Ser
                         {
                             return Err(invalid());
                         }
-                        let pixels = if encoding == 0 {
+                        if encoding == 0 {
                             let mut bytes = vec![0; size * 4];
                             stream.read_exact(&mut bytes)?;
-                            bgra(&bytes)
+                            let pixels = bgra(&bytes);
+                            apply_tile(frame, x, y, width, height, pixels);
                         } else {
                             if exact::<1>(stream)?[0] & 0xf0 != 0x90 {
                                 return Err(invalid());
@@ -296,34 +413,17 @@ pub fn read_message(stream: &mut impl Read, frame: &mut Frame) -> io::Result<Ser
                             }
                             let mut bytes = vec![0; length];
                             stream.read_exact(&mut bytes)?;
-                            let mut decoder = image::ImageReader::with_format(
-                                std::io::Cursor::new(bytes),
-                                image::ImageFormat::Jpeg,
-                            );
-                            let mut limits = image::Limits::default();
-                            limits.max_image_width = Some(u32::from(width));
-                            limits.max_image_height = Some(u32::from(height));
-                            limits.max_alloc = Some(32 * 1024 * 1024);
-                            decoder.limits(limits);
-                            let image = decoder.decode().map_err(|_| invalid())?.into_rgb8();
-                            if image.dimensions() != (u32::from(width), u32::from(height)) {
-                                return Err(invalid());
-                            }
-                            image
-                                .pixels()
-                                .map(|p| Color32::from_rgb(p[0], p[1], p[2]))
-                                .collect()
-                        };
-                        for row in 0..usize::from(height) {
-                            let start = (usize::from(y) + row) * fw + usize::from(x);
-                            let source = row * usize::from(width);
-                            frame.image.pixels[start..start + usize::from(width)]
-                                .copy_from_slice(&pixels[source..source + usize::from(width)]);
+                            jpeg_batch.push((x, y, width, height, bytes));
                         }
                     }
                     _ => return Err(invalid()),
                 }
             }
+            // Request the next incremental frame as soon as all compressed bytes
+            // have left the socket, overlapping remote capture with local CPU
+            // JPEG decoding while keeping strictly one frame in flight on wire.
+            on_wire_read(frame.image.size)?;
+            flush_jpeg_batch(frame, &mut jpeg_batch)?;
             if count != 0 {
                 frame.sequence = frame.sequence.wrapping_add(1);
             }

@@ -541,7 +541,12 @@ pub fn disconnect_lan(token: Option<&str>) -> Result<Status> {
 }
 
 pub fn resume_lan(token: Option<&str>) -> Result<Status> {
-    client()?.request("POST", "/v1/lab/resume-lan", token, Some(json!({})))?;
+    Client::with_timeout(ADDRESS, Duration::from_secs(65))?.request(
+        "POST",
+        "/v1/lab/resume-lan",
+        token,
+        Some(json!({})),
+    )?;
     status(token)
 }
 
@@ -549,7 +554,7 @@ pub fn select_lan_target(token: Option<&str>, device_id: &str) -> Result<Status>
     if token.is_none() || !valid_id(device_id) {
         return Err("登录后请选择一台在线设备".into());
     }
-    Client::with_timeout(ADDRESS, Duration::from_secs(20))?.request(
+    Client::with_timeout(ADDRESS, Duration::from_secs(65))?.request(
         "POST",
         "/v1/lab/lan-target",
         token,

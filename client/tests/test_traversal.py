@@ -74,6 +74,12 @@ class TraversalTests(unittest.TestCase):
         self.assertIn('typ srflx', result)
         private_only = self.SDP.split('a=candidate:map')[0] + 'a=end-of-candidates\r\n'
         self.assertEqual(reachable_description(private_only, other), private_only)
+        # Same public NAT IP (multi-VLAN office without hairpinning) keeps private host candidates.
+        self.assertEqual(reachable_description(self.SDP, other, {'203.0.113.10'}), self.SDP)
+        # Different public NAT IP still prunes off-LAN private host candidates.
+        different_nat = reachable_description(self.SDP, other, {'198.51.100.20'})
+        self.assertNotIn('typ host', different_nat)
+        self.assertIn('typ srflx', different_nat)
 
     def test_nat_remapped_detection_and_answer_pacing_delay(self):
         preserved = self.SDP.replace('10001 typ srflx raddr 192.168.1.2 rport 40000',

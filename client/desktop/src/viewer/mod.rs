@@ -14,11 +14,51 @@ struct Shared {
     clipboard: Option<String>,
     clipboard_available: bool,
     error: Option<String>,
+    last_activity: Instant,
+}
+const MAX_PARTIAL_TILES: usize = 160;
+const STALL_NOTICE_AFTER: Duration = Duration::from_secs(4);
+
+enum ImagePatch {
+    Full(egui::ColorImage),
+    Partial(Vec<wire::TilePatch>),
 }
 struct PictureUpdate {
-    image: Option<Arc<egui::ColorImage>>,
+    image: Option<ImagePatch>,
     cursor: Option<(egui::ColorImage, [u16; 2])>,
     cursor_pos: Option<[u16; 2]>,
+}
+
+fn select_image_patch(
+    frame: &mut wire::Frame,
+    pending: Option<ImagePatch>,
+    last_sent_size: &mut Option<[usize; 2]>,
+) -> Option<ImagePatch> {
+    let size_changed = *last_sent_size != Some(frame.image.size);
+    if frame.resized || size_changed {
+        *last_sent_size = Some(frame.image.size);
+        frame.dirty_tiles.clear();
+        Some(ImagePatch::Full(frame.image.clone()))
+    } else if !frame.image_changed {
+        pending
+    } else if frame.dirty_tiles.len() > MAX_PARTIAL_TILES {
+        frame.dirty_tiles.clear();
+        Some(ImagePatch::Full(frame.image.clone()))
+    } else {
+        let tiles = std::mem::take(&mut frame.dirty_tiles);
+        match pending {
+            Some(ImagePatch::Full(_)) => Some(ImagePatch::Full(frame.image.clone())),
+            Some(ImagePatch::Partial(mut prev)) => {
+                if prev.len() + tiles.len() > MAX_PARTIAL_TILES {
+                    Some(ImagePatch::Full(frame.image.clone()))
+                } else {
+                    prev.extend(tiles);
+                    Some(ImagePatch::Partial(prev))
+                }
+            }
+            None => Some(ImagePatch::Partial(tiles)),
+        }
+    }
 }
 impl Shared {
     fn new() -> Self {
@@ -27,6 +67,7 @@ impl Shared {
             clipboard: None,
             clipboard_available: false,
             error: None,
+            last_activity: Instant::now(),
         }
     }
 }
@@ -76,7 +117,7 @@ impl Peer {
             counters: counters.clone(),
         };
         let state = Arc::new(Mutex::new(Shared::new()));
-        let (writer, receiver) = mpsc::sync_channel::<Vec<u8>>(1024);
+        let (writer, receiver) = mpsc::sync_channel::<Vec<u8>>(4096);
         let (ready_sender, ready_receiver) = mpsc::channel();
         let send = writer.clone();
         let snapshot = state.clone();
@@ -93,22 +134,37 @@ impl Peer {
                     // expiry are the agent's job, not a picture inactivity timeout.
                     input.inner.set_read_timeout(None)?;
                     let mut published_sequence = 0;
+                    let mut last_sent_size: Option<[usize; 2]> = None;
                     loop {
-                        let message = wire::read_message(&mut input, &mut frame)?;
+                        let message =
+                            wire::read_message_with_ack(&mut input, &mut frame, |size| {
+                                // At most one frame outstanding. Send the next
+                                // request as soon as wire bytes are read, overlapping
+                                // remote capture with local JPEG decoding.
+                                send.try_send(wire::update(size[0] as u16, size[1] as u16, true))
+                                    .map_err(|_| std::io::Error::other("远控发送队列已满"))
+                            })?;
                         let mut repaint = false;
                         if let Ok(mut value) = snapshot.lock() {
+                            value.last_activity = Instant::now();
                             match message {
                                 wire::ServerMessage::Updated => {
                                     if frame.sequence != published_sequence {
                                         // Cursor-only and idle updates do not copy a
                                         // multi-megabyte desktop or upload a new GPU
-                                        // texture. Preserve the last pending image
-                                        // if its UI frame has not yet been drawn.
-                                        let image = if frame.image_changed {
-                                            Some(Arc::new(frame.image.clone()))
-                                        } else {
-                                            value.latest.take().and_then(|update| update.image)
-                                        };
+                                        // texture. Incremental tile updates send only
+                                        // dirty sub-rectangles instead of cloning and
+                                        // re-uploading the full framebuffer. Always
+                                        // send a Full image on first frame or after
+                                        // any desktop resize (-223) even if the resize
+                                        // arrived before pixel tiles.
+                                        let pending =
+                                            value.latest.take().and_then(|update| update.image);
+                                        let image = select_image_patch(
+                                            &mut frame,
+                                            pending,
+                                            &mut last_sent_size,
+                                        );
                                         value.latest = Some(PictureUpdate {
                                             image,
                                             cursor: frame.cursor.clone(),
@@ -117,14 +173,6 @@ impl Peer {
                                         published_sequence = frame.sequence;
                                         repaint = true;
                                     }
-                                    // At most one frame outstanding. A reader does
-                                    // not create an ever-growing video queue.
-                                    send.try_send(wire::update(
-                                        frame.image.size[0] as u16,
-                                        frame.image.size[1] as u16,
-                                        true,
-                                    ))
-                                    .map_err(|_| std::io::Error::other("远控发送队列已满"))?;
                                 }
                                 wire::ServerMessage::Clipboard(text) => {
                                     value.clipboard = Some(text);
@@ -211,7 +259,7 @@ struct Viewer {
     cursor_texture: Option<egui::TextureHandle>,
     cursor_hotspot: [u16; 2],
     cursor_position: Option<[u16; 2]>,
-    image: Option<Arc<egui::ColorImage>>,
+    image: Option<egui::ColorImage>,
     keys: BTreeSet<u32>,
     pointer_mask: u8,
     read_only: bool,
@@ -221,7 +269,10 @@ struct Viewer {
     pinned: bool,
     quality: u8,
     last_pointer: Option<[u16; 2]>,
+    pending_motion: Option<[u16; 2]>,
     last_motion: Instant,
+    last_server_activity: Instant,
+    was_focused: bool,
     started: Instant,
     notice: Option<(String, Instant)>,
     error: Option<(String, Instant)>,
@@ -252,7 +303,10 @@ impl Viewer {
             pinned: true,
             quality,
             last_pointer: None,
+            pending_motion: None,
             last_motion: Instant::now(),
+            last_server_activity: Instant::now(),
+            was_focused: true,
             started: Instant::now(),
             notice: None,
             error: None,
@@ -262,6 +316,7 @@ impl Viewer {
         }
     }
     fn release_input(&mut self) {
+        self.pending_motion = None;
         for key in std::mem::take(&mut self.keys) {
             self.peer.send(wire::key(key, false));
         }
@@ -270,6 +325,13 @@ impl Viewer {
             self.peer
                 .send(wire::pointer(self.last_pointer.unwrap_or([0, 0]), 0));
         }
+    }
+    fn stalled_seconds(&self) -> Option<u64> {
+        if self.error.is_some() || self.texture.is_none() {
+            return None;
+        }
+        let elapsed = self.last_server_activity.elapsed();
+        (elapsed >= STALL_NOTICE_AFTER).then(|| elapsed.as_secs())
     }
     fn feedback(&mut self, text: &str) {
         self.notice = Some((text.into(), Instant::now()));
@@ -346,16 +408,32 @@ impl Viewer {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let (frame, clipboard, available, error) = if let Ok(mut value) = self.peer.state.lock() {
-            (
-                value.latest.take(),
-                value.clipboard.take(),
-                std::mem::take(&mut value.clipboard_available),
-                value.error.take(),
-            )
-        } else {
-            (None, None, false, Some("远控状态不可用，请重新连接".into()))
-        };
+        let (frame, clipboard, available, error, activity) =
+            if let Ok(mut value) = self.peer.state.lock() {
+                (
+                    value.latest.take(),
+                    value.clipboard.take(),
+                    std::mem::take(&mut value.clipboard_available),
+                    value.error.take(),
+                    Some(value.last_activity),
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    false,
+                    Some("远控状态不可用，请重新连接".into()),
+                    None,
+                )
+            };
+        if let Some(at) = activity {
+            if at > self.last_server_activity {
+                self.last_server_activity = at;
+            }
+        }
+        if frame.is_some() {
+            self.last_server_activity = Instant::now();
+        }
         if let Some(text) = error {
             if self.error.is_none() {
                 self.end_session(text, false);
@@ -364,17 +442,44 @@ impl Viewer {
         // A final buffered frame may arrive alongside EOF or after the user
         // ends control. Never bring private remote pixels back into a summary.
         if let Some(frame) = frame.filter(|_| self.error.is_none()) {
-            if let Some(image) = frame.image {
-                if let Some(texture) = &mut self.texture {
-                    texture.set(image.clone(), egui::TextureOptions::LINEAR);
-                } else {
-                    self.texture = Some(ctx.load_texture(
-                        "remote-desktop",
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    ));
+            if let Some(patch) = frame.image {
+                match patch {
+                    ImagePatch::Full(image) => {
+                        if let Some(texture) = &mut self.texture {
+                            texture.set(image.clone(), egui::TextureOptions::LINEAR);
+                        } else {
+                            self.texture = Some(ctx.load_texture(
+                                "remote-desktop",
+                                image.clone(),
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        self.image = Some(image);
+                    }
+                    ImagePatch::Partial(tiles) => {
+                        if let (Some(texture), Some(canvas)) = (&mut self.texture, &mut self.image)
+                        {
+                            let [cw, ch] = canvas.size;
+                            for tile in tiles {
+                                let [tx, ty] = tile.pos;
+                                let [tw, th] = tile.image.size;
+                                if tx + tw <= cw && ty + th <= ch {
+                                    for row in 0..th {
+                                        let dst = (ty + row) * cw + tx;
+                                        let src = row * tw;
+                                        canvas.pixels[dst..dst + tw]
+                                            .copy_from_slice(&tile.image.pixels[src..src + tw]);
+                                    }
+                                    texture.set_partial(
+                                        tile.pos,
+                                        tile.image,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-                self.image = Some(image);
             }
             self.cursor_position = frame.cursor_pos;
             if let Some((image, hotspot)) = frame.cursor {
@@ -426,17 +531,20 @@ impl Viewer {
                         RichText::new(remote::format_id(&self.peer_id))
                             .font(theme::device_id_font(12.0)),
                     );
-                    ui.label(
-                        RichText::new(if self.error.is_some() {
-                            "连接已结束"
-                        } else if self.texture.is_some() {
-                            "● 加密连接"
-                        } else {
-                            "正在连接…"
-                        })
-                        .size(12.0)
-                        .color(theme::palette().state_success),
-                    );
+                    let stalled = self.stalled_seconds();
+                    let (status_text, status_color) = if self.error.is_some() {
+                        ("连接已结束".to_string(), theme::palette().text_muted)
+                    } else if let Some(secs) = stalled {
+                        (
+                            format!("● 连接中断，等待恢复 ({secs}s)…"),
+                            theme::palette().state_warning,
+                        )
+                    } else if self.texture.is_some() {
+                        ("● 加密连接".to_string(), theme::palette().state_success)
+                    } else {
+                        ("正在连接…".to_string(), theme::palette().state_success)
+                    };
+                    ui.label(RichText::new(status_text).size(12.0).color(status_color));
                     if let Some(image) = &self.image {
                         ui.label(
                             RichText::new(format!("{} × {}", image.size[0], image.size[1]))
@@ -516,8 +624,12 @@ impl Viewer {
                         Color32::WHITE,
                     );
                 }
+                let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+                let stalled = self.stalled_seconds();
+                let track_local_cursor =
+                    response.hovered() && !self.read_only && stalled.is_none() && focused;
                 if let Some(cursor) = &self.cursor_texture {
-                    let position = if response.hovered() {
+                    let position = if track_local_cursor {
                         response.hover_pos().map(|p| p - rect.min)
                     } else {
                         self.cursor_position
@@ -535,7 +647,7 @@ impl Viewer {
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
-                        if response.hovered() {
+                        if track_local_cursor {
                             ctx.set_cursor_icon(egui::CursorIcon::None);
                         }
                     }
@@ -592,7 +704,7 @@ impl Viewer {
                                 .clicked()
                                 {
                                     if let Some(image) = &self.image {
-                                        ctx.copy_image((**image).clone());
+                                        ctx.copy_image(image.clone());
                                         self.feedback("截图已复制到剪贴板");
                                     }
                                 }
@@ -669,19 +781,30 @@ impl Viewer {
                 response.request_focus();
             }
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
-            let owns_pointer = ctx.pointer_hover_pos().is_some_and(|p| {
+            let point_owned = |p: egui::Pos2| {
                 rect.contains(p)
                     && !toolbar_rect.is_some_and(|bar| bar.contains(p))
                     && ctx.layer_id_at(p) == Some(response.layer_id)
-            });
-            if self.read_only || !focused || self.error.is_some() {
+            };
+            let owns_pointer = ctx.pointer_hover_pos().is_some_and(point_owned);
+            if self.read_only || self.error.is_some() {
                 self.release_input();
             } else {
+                if self.was_focused && !focused {
+                    // Release held keys and buttons once when OS focus is lost so
+                    // switching windows never leaves modifiers or drags stuck.
+                    self.release_input();
+                } else if !focused {
+                    // Never leave keyboard keys held while unfocused.
+                    for key in std::mem::take(&mut self.keys) {
+                        self.peer.send(wire::key(key, false));
+                    }
+                }
                 let events = ctx.input(|i| i.events.clone());
                 let mut coalesced_move: Option<egui::Pos2> = None;
                 for event in events {
                     match event {
-                        egui::Event::PointerMoved(position) if owns_pointer => {
+                        egui::Event::PointerMoved(position) if focused && point_owned(position) => {
                             coalesced_move = Some(position);
                         }
                         egui::Event::PointerButton {
@@ -689,25 +812,35 @@ impl Viewer {
                             button,
                             pressed,
                             ..
-                        } if owns_pointer || !pressed && self.pointer_mask != 0 => {
+                        } if point_owned(pos) || (!pressed && self.pointer_mask != 0) => {
                             coalesced_move = None;
+                            self.pending_motion = None;
+                            if pressed && !focused && point_owned(pos) {
+                                // X11/winit XI_FocusOut grab glitches or unfocused
+                                // clicks directly on the remote canvas must still
+                                // restore focus and deliver the user's click.
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                response.request_focus();
+                            }
                             let bit = match button {
                                 egui::PointerButton::Primary => 1,
                                 egui::PointerButton::Middle => 2,
                                 egui::PointerButton::Secondary => 4,
                                 _ => 0,
                             };
-                            if pressed {
-                                self.pointer_mask |= bit;
-                            } else {
-                                self.pointer_mask &= !bit;
+                            if bit != 0 {
+                                if pressed {
+                                    self.pointer_mask |= bit;
+                                } else {
+                                    self.pointer_mask &= !bit;
+                                }
+                                let point =
+                                    map_pointer(pos, rect, scale, self.image.as_ref().unwrap().size);
+                                self.last_pointer = Some(point);
+                                self.peer.send(wire::pointer(point, self.pointer_mask));
                             }
-                            let point =
-                                map_pointer(pos, rect, scale, self.image.as_ref().unwrap().size);
-                            self.last_pointer = Some(point);
-                            self.peer.send(wire::pointer(point, self.pointer_mask));
                         }
-                        egui::Event::MouseWheel { delta, .. } if owns_pointer => {
+                        egui::Event::MouseWheel { delta, .. } if focused && owns_pointer => {
                             let wheel = if delta.y > 0.0 {
                                 8
                             } else if delta.y < 0.0 {
@@ -722,7 +855,7 @@ impl Viewer {
                                 self.peer.send(wire::pointer(point, self.pointer_mask));
                             }
                         }
-                        egui::Event::ModifiersChanged(modifiers) => {
+                        egui::Event::ModifiersChanged(modifiers) if focused => {
                             self.modifiers(modifiers)
                         }
                         egui::Event::Key {
@@ -730,7 +863,7 @@ impl Viewer {
                             pressed,
                             modifiers,
                             ..
-                        } => {
+                        } if focused => {
                             if let Some(symbol) = keysym(key, modifiers) {
                                 if pressed {
                                     self.modifiers(modifiers);
@@ -749,14 +882,14 @@ impl Viewer {
                                 }
                             }
                         }
-                        egui::Event::Text(text) => {
+                        egui::Event::Text(text) if focused => {
                             for character in text.chars().take(4096) {
                                 let symbol = unicode_symbol(character);
                                 self.peer.send(wire::key(symbol, true));
                                 self.peer.send(wire::key(symbol, false));
                             }
                         }
-                        egui::Event::Paste(text) => {
+                        egui::Event::Paste(text) if focused => {
                             if !self.clipboard_enabled {
                                 self.shortcut(b'v');
                             } else if let Ok(message) = wire::clipboard(&text) {
@@ -766,7 +899,7 @@ impl Viewer {
                                 self.feedback("剪贴板内容过大，未发送");
                             }
                         }
-                        egui::Event::Copy | egui::Event::Cut => {
+                        egui::Event::Copy | egui::Event::Cut if focused => {
                             let symbol = if matches!(event, egui::Event::Cut) {
                                 u32::from(b'x')
                             } else {
@@ -777,24 +910,55 @@ impl Viewer {
                         _ => {}
                     }
                 }
-                if let Some(position) = coalesced_move {
-                    if self.last_motion.elapsed() >= Duration::from_millis(10) {
+                if focused {
+                    if let Some(position) = coalesced_move {
                         let point = map_pointer(
                             position,
                             rect,
                             scale,
                             self.image.as_ref().unwrap().size,
                         );
-                        if self.last_pointer != Some(point) {
-                            self.last_pointer = Some(point);
-                            self.last_motion = Instant::now();
-                            self.peer.send(wire::pointer(point, self.pointer_mask));
-                        }
-                    } else {
-                        ctx.request_repaint_after(Duration::from_millis(10));
+                        self.pending_motion = Some(point);
                     }
+                    if let Some(point) = self.pending_motion {
+                        if self.last_motion.elapsed() >= Duration::from_millis(16) {
+                            self.pending_motion = None;
+                            if self.last_pointer != Some(point) {
+                                self.last_pointer = Some(point);
+                                self.last_motion = Instant::now();
+                                self.peer.send(wire::pointer(point, self.pointer_mask));
+                            }
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        }
+                    }
+                } else {
+                    self.pending_motion = None;
                 }
             }
+            self.was_focused = focused;
+        }
+        if let Some(secs) = self.stalled_seconds() {
+            egui::Area::new(egui::Id::new("viewer-stall-notice"))
+                .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 54.0))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::palette().bg_card)
+                        .stroke(egui::Stroke::new(1.0, theme::palette().state_warning))
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "网络暂时中断，正在等待恢复（已停顿 {secs} 秒）"
+                                ))
+                                .size(12.0)
+                                .color(theme::palette().state_warning),
+                            );
+                        });
+                });
         }
         if let Some((message, at)) = &self.notice {
             if at.elapsed() < Duration::from_secs(3) {
@@ -952,7 +1116,7 @@ impl Viewer {
             });
             #[cfg(not(test))]
             let _ = summary;
-            if at.elapsed() > Duration::from_secs(30) {
+            if self.ended_normally && at.elapsed() > Duration::from_secs(30) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1237,7 +1401,7 @@ mod tests {
             let (writer, messages) = mpsc::sync_channel(64);
             let mut state = Shared::new();
             state.latest = Some(PictureUpdate {
-                image: Some(Arc::new(egui::ColorImage::filled(
+                image: Some(ImagePatch::Full(egui::ColorImage::filled(
                     [320, 200],
                     Color32::BLACK,
                 ))),
@@ -1264,19 +1428,25 @@ mod tests {
             }
         }
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.frame_focused(events, true);
+        }
+        fn frame_focused(&mut self, events: Vec<egui::Event>, focused: bool) {
             self.time += 0.02;
-            let output = self.ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        Vec2::new(1280.0, 800.0),
-                    )),
-                    time: Some(self.time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| self.viewer.draw(ui),
-            );
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1280.0, 800.0),
+                )),
+                time: Some(self.time),
+                focused,
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .focused = Some(focused);
+            let output = self.ctx.run_ui(raw, |ui| self.viewer.draw(ui));
             self.commands = output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .clone();
@@ -1448,7 +1618,10 @@ mod tests {
         {
             let mut shared = h.viewer.peer.state.lock().unwrap();
             shared.latest = Some(PictureUpdate {
-                image: Some(Arc::new(egui::ColorImage::filled([2, 2], Color32::RED))),
+                image: Some(ImagePatch::Full(egui::ColorImage::filled(
+                    [2, 2],
+                    Color32::RED,
+                ))),
                 cursor: Some((egui::ColorImage::filled([1, 1], Color32::BLUE), [0, 0])),
                 cursor_pos: Some([1, 1]),
             });
@@ -1467,6 +1640,79 @@ mod tests {
         h.viewer.end_session("duplicate".into(), false);
         assert_eq!(h.viewer.ended_after, ended);
         assert!(h.viewer.ended_normally);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn partial_tile_patch_updates_local_canvas_in_place() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let ptr = h.viewer.image.as_ref().unwrap().pixels.as_ptr();
+        {
+            let mut shared = h.viewer.peer.state.lock().unwrap();
+            shared.latest = Some(PictureUpdate {
+                image: Some(ImagePatch::Partial(vec![wire::TilePatch {
+                    pos: [10, 20],
+                    image: egui::ColorImage::filled([4, 3], Color32::GREEN),
+                }])),
+                cursor: None,
+                cursor_pos: None,
+            });
+        }
+        h.frame(vec![]);
+        let canvas = h.viewer.image.as_ref().unwrap();
+        assert_eq!(canvas.pixels.as_ptr(), ptr, "partial update keeps canvas allocation");
+        assert_eq!(canvas.pixels[20 * 320 + 10], Color32::GREEN);
+        assert_eq!(canvas.pixels[22 * 320 + 13], Color32::GREEN);
+        assert_eq!(canvas.pixels[0], Color32::BLACK);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn desktop_resize_forces_full_patch_even_before_next_partial_tile() {
+        let mut frame = wire::Frame::new(320, 200).unwrap();
+        let mut last_size = None;
+        let first = select_image_patch(&mut frame, None, &mut last_size);
+        assert!(matches!(first, Some(ImagePatch::Full(_))));
+        assert_eq!(last_size, Some([320, 200]));
+
+        // Simulate standalone -223 resize message (resized=true, dirty_tiles empty).
+        let mut resize_msg = vec![0, 0, 0, 1];
+        resize_msg.extend([0u16, 0, 640, 480].into_iter().flat_map(u16::to_be_bytes));
+        resize_msg.extend((-223i32).to_be_bytes());
+        wire::read_message(&mut resize_msg.as_slice(), &mut frame).unwrap();
+        assert!(frame.resized && frame.dirty_tiles.is_empty());
+
+        let resized_patch = select_image_patch(&mut frame, None, &mut last_size);
+        assert!(matches!(
+            resized_patch,
+            Some(ImagePatch::Full(ref img)) if img.size == [640, 480]
+        ));
+        assert_eq!(last_size, Some([640, 480]));
+
+        // Even if a standalone resize was not consumed before the next partial tile,
+        // last_size mismatch still forces Full instead of dropping out-of-bounds tiles.
+        let mut stale_last_size = Some([320, 200]);
+        let mut tile_msg = vec![0, 0, 0, 1];
+        tile_msg.extend([500u16, 400, 1, 1].into_iter().flat_map(u16::to_be_bytes));
+        tile_msg.extend(0i32.to_be_bytes());
+        tile_msg.extend([10, 20, 30, 0]);
+        wire::read_message(&mut tile_msg.as_slice(), &mut frame).unwrap();
+        assert!(!frame.resized && frame.dirty_tiles.len() == 1);
+        let forced_full = select_image_patch(&mut frame, None, &mut stale_last_size);
+        assert!(matches!(
+            forced_full,
+            Some(ImagePatch::Full(ref img)) if img.size == [640, 480]
+        ));
+        assert_eq!(stale_last_size, Some([640, 480]));
+
+        // Next 1-tile update at the already-synced resolution uses Partial cleanly.
+        wire::read_message(&mut tile_msg.as_slice(), &mut frame).unwrap();
+        let partial = select_image_patch(&mut frame, None, &mut last_size);
+        assert!(matches!(
+            partial,
+            Some(ImagePatch::Partial(ref tiles)) if tiles.len() == 1 && tiles[0].pos == [500, 400]
+        ));
     }
 
     #[test]
@@ -1525,5 +1771,155 @@ mod tests {
             Some(u32::from(b'a'))
         );
         assert_eq!(keysym(egui::Key::A, egui::Modifiers::NONE), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unfocused_canvas_click_restores_focus_and_delivers_left_and_right_clicks() {
+        let mut h = Harness::new();
+        h.frame_focused(vec![], true);
+        let point = egui::pos2(640.0, 400.0);
+        // Simulate winit/X11 XI_FocusOut while clicking on the remote canvas.
+        for (button, expected_mask) in [
+            (egui::PointerButton::Primary, 1u8),
+            (egui::PointerButton::Secondary, 4u8),
+        ] {
+            h.frame_focused(
+                vec![
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL,
+                    },
+                ],
+                false,
+            );
+            assert!(
+                h.commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::Focus)),
+                "unfocused canvas click must request OS focus"
+            );
+            h.frame_focused(
+                vec![egui::Event::PointerButton {
+                    pos: point,
+                    button,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                false,
+            );
+            let msgs: Vec<_> = h.messages.try_iter().collect();
+            assert!(
+                msgs.iter().all(|m| m[0] != 4),
+                "keyboard events must still be blocked while unfocused"
+            );
+            assert_eq!(msgs.len(), 2, "press and release must both be delivered");
+            assert_eq!(msgs[0][0], 5);
+            assert_eq!(msgs[0][1], expected_mask);
+            assert_eq!(msgs[1][0], 5);
+            assert_eq!(msgs[1][1], 0);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn focus_loss_releases_held_keys_and_buttons_once() {
+        let mut h = Harness::new();
+        h.frame_focused(vec![], true);
+        h.viewer.keys.insert(0xffe3);
+        h.viewer.pointer_mask = 1;
+        h.viewer.last_pointer = Some([40, 50]);
+        h.frame_focused(vec![], false);
+        let msgs: Vec<_> = h.messages.try_iter().collect();
+        assert_eq!(
+            msgs,
+            [wire::key(0xffe3, false), wire::pointer([40, 50], 0)]
+        );
+        // Subsequent unfocused frames do not spam repeated releases.
+        h.frame_focused(vec![], false);
+        assert!(h.messages.try_iter().next().is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pointer_button_delivers_when_pointer_gone_in_same_frame() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        let point = egui::pos2(640.0, 400.0);
+        h.frame(vec![
+            egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerGone,
+        ]);
+        let msgs: Vec<_> = h.messages.try_iter().collect();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0][0], 5);
+        assert_eq!(msgs[0][1], 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn throttled_pointer_motion_flushes_final_position() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        h.viewer.last_motion = Instant::now();
+        let target = egui::pos2(640.0, 400.0);
+        h.frame(vec![egui::Event::PointerMoved(target)]);
+        assert!(
+            h.messages.try_iter().next().is_none(),
+            "within 16ms throttle window motion is deferred, not dropped"
+        );
+        assert!(h.viewer.pending_motion.is_some());
+        h.viewer.last_motion = Instant::now() - Duration::from_millis(20);
+        h.frame(vec![]);
+        let msgs: Vec<_> = h.messages.try_iter().collect();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0][0], 5);
+        assert!(h.viewer.pending_motion.is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn abnormal_disconnect_does_not_auto_close_after_30s_and_stall_notice_activates() {
+        let mut h = Harness::new();
+        h.frame(vec![]);
+        assert!(h.viewer.stalled_seconds().is_none());
+        h.viewer.last_server_activity = Instant::now() - Duration::from_secs(6);
+        assert!(h.viewer.stalled_seconds().is_some_and(|s| s >= 6));
+
+        h.viewer.end_session("连接已结束，请重新连接设备".into(), false);
+        h.viewer.error = Some((
+            "连接已结束，请重新连接设备".into(),
+            Instant::now() - Duration::from_secs(35),
+        ));
+        h.frame(vec![]);
+        assert!(
+            !h.commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)),
+            "abnormal disconnect must keep reconnect summary open instead of auto-closing"
+        );
+
+        h.viewer.ended_normally = true;
+        h.frame(vec![]);
+        assert!(
+            h.commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)),
+            "normal user-ended summary still auto-closes after 30s"
+        );
     }
 }

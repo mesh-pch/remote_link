@@ -1,17 +1,19 @@
 use crate::{
     input::{Input, InputQueue},
-    invalid, Cursor, Desktop, Rect, Result, MAX_CLIPBOARD,
+    invalid, Cursor, Desktop, DirtyRegion, Rect, Result, MAX_CLIPBOARD,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    os::unix::net::UnixStream,
+    fs::File,
+    os::unix::{fs::FileExt, net::UnixStream},
     time::{Duration, Instant},
 };
 use x11rb::{
     connection::Connection,
     protocol::{
         damage::{ConnectionExt as _, ReportLevel},
+        shm::ConnectionExt as _,
         xfixes::ConnectionExt as _,
         xproto::*,
         xtest::ConnectionExt as _,
@@ -20,6 +22,12 @@ use x11rb::{
     rust_connection::{DefaultStream, RustConnection},
     wrapper::ConnectionExt as _,
 };
+
+struct ShmBuffer {
+    seg: u32,
+    file: File,
+    capacity: usize,
+}
 
 pub fn local_display(value: &str) -> Result<(u16, usize)> {
     let value = value
@@ -257,11 +265,20 @@ pub struct Capture {
     clipboard_at: Instant,
     keys: KeyMapper,
     dirty_scratch: BTreeSet<u8>,
+    scratch_bound: BTreeMap<u8, u32>,
+    pending_self_mapping_notifies: usize,
     input: InputQueue,
     held_keys: BTreeSet<u8>,
     buttons: u8,
+    last_input: Instant,
     damage: Option<u32>,
+    dirty_area: Option<Rect>,
+    damage_precleared: bool,
+    shm_supported: bool,
+    shm: Option<ShmBuffer>,
     last_capture: Instant,
+    last_full_capture: Instant,
+    cached_dimensions: Option<((u16, u16), Instant)>,
 }
 
 impl Capture {
@@ -327,6 +344,8 @@ impl Capture {
             )?
             .check()?;
         connection.flush()?;
+        let initial_dimensions = (screen.width_in_pixels, screen.height_in_pixels);
+        let now = Instant::now();
         Ok(Self {
             connection,
             root,
@@ -336,22 +355,116 @@ impl Capture {
             clipboard: String::new(),
             clipboard_owner: 0,
             selection_pending: false,
-            selection_at: Instant::now(),
-            clipboard_at: Instant::now() - Duration::from_secs(1),
+            selection_at: now,
+            clipboard_at: now - Duration::from_secs(1),
             keys,
             dirty_scratch: BTreeSet::new(),
+            scratch_bound: BTreeMap::new(),
+            pending_self_mapping_notifies: 0,
             input: InputQueue::default(),
             held_keys: BTreeSet::new(),
             buttons: 0,
+            last_input: now - Duration::from_secs(1),
             damage: None,
-            last_capture: Instant::now(),
+            dirty_area: None,
+            damage_precleared: false,
+            shm_supported: false,
+            shm: None,
+            last_capture: now,
+            last_full_capture: now,
+            cached_dimensions: Some((initial_dimensions, now)),
         })
     }
 
+    fn pointer_bounds(&mut self) -> Result<(u16, u16)> {
+        if let Some((dims, at)) = self.cached_dimensions {
+            if at.elapsed() < Duration::from_secs(10) {
+                return Ok(dims);
+            }
+        }
+        self.dimensions()
+    }
+
+    fn ensure_shm(&mut self, bytes: usize) -> Result<Option<u32>> {
+        if !self.shm_supported || bytes == 0 {
+            return Ok(None);
+        }
+        if let Some(shm) = &self.shm {
+            if shm.capacity >= bytes {
+                return Ok(Some(shm.seg));
+            }
+        }
+        if let Some(old) = self.shm.take() {
+            let _ = self.connection.shm_detach(old.seg);
+        }
+        // Round up to 4 MiB chunks to avoid re-attaching across varying dirty rects.
+        let capacity = bytes.div_ceil(4 * 1024 * 1024) * (4 * 1024 * 1024);
+        let fd = match rustix::fs::memfd_create(
+            c"remote-link-shm",
+            rustix::fs::MemfdFlags::CLOEXEC,
+        ) {
+            Ok(fd) => fd,
+            Err(_) => {
+                self.shm_supported = false;
+                return Ok(None);
+            }
+        };
+        if rustix::fs::ftruncate(&fd, capacity as u64).is_err() {
+            self.shm_supported = false;
+            return Ok(None);
+        }
+        let Ok(dup) = fd.try_clone() else {
+            self.shm_supported = false;
+            return Ok(None);
+        };
+        let seg = self.connection.generate_id()?;
+        if self
+            .connection
+            .shm_attach_fd(seg, dup, false)?
+            .check()
+            .is_err()
+        {
+            self.shm_supported = false;
+            return Ok(None);
+        }
+        self.shm = Some(ShmBuffer {
+            seg,
+            file: File::from(fd),
+            capacity,
+        });
+        Ok(Some(seg))
+    }
+
+    fn drain_damage(&mut self, damage: u32, bounds: (u16, u16)) -> Result<bool> {
+        let mut overflow = false;
+        for count in 0..=65536usize {
+            match self.connection.poll_for_event()? {
+                Some(Event::DamageNotify(event)) if event.damage == damage => {
+                    if count < 65536 {
+                        self.dirty_area = union_damage(self.dirty_area, event.area, bounds);
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        if overflow {
+            // Drain any remaining queued events so the X11 buffer cannot lag.
+            while self.connection.poll_for_event()?.is_some() {}
+        }
+        Ok(overflow)
+    }
+
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
+        // XTest availability is verified at startup. Avoid synchronous XSync
+        // round-trips per keystroke/click that stall 200-500ms when Xorg is busy
+        // under heavy GPU load; apply_input() flushes the batch once.
         self.connection
             .xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?
-            .check()?;
+            .ignore_error();
         Ok(())
     }
 
@@ -363,17 +476,25 @@ impl Capture {
             match event {
                 Input::Key { code, down, keysym } => {
                     if let Some(keysym) = keysym {
-                        let syms = self.keys.scratch_syms(keysym);
-                        self.connection
-                            .change_keyboard_mapping(
-                                1,
-                                code,
-                                self.keys.keysyms_per_keycode,
-                                &syms,
-                            )?
-                            .check()?;
-                        self.connection.sync()?;
-                        self.dirty_scratch.insert(code);
+                        if self.scratch_bound.get(&code) != Some(&keysym) {
+                            let syms = self.keys.scratch_syms(keysym);
+                            // Same-connection X11 requests execute strictly in FIFO
+                            // order, so ChangeKeyboardMapping takes effect before
+                            // the immediately following XTest key press without a
+                            // blocking round-trip sync.
+                            self.connection
+                                .change_keyboard_mapping(
+                                    1,
+                                    code,
+                                    self.keys.keysyms_per_keycode,
+                                    &syms,
+                                )?
+                                .ignore_error();
+                            self.dirty_scratch.insert(code);
+                            self.scratch_bound.insert(code, keysym);
+                            self.pending_self_mapping_notifies =
+                                self.pending_self_mapping_notifies.saturating_add(1);
+                        }
                     }
                     self.fake(
                         if down {
@@ -400,15 +521,25 @@ impl Capture {
     }
 
     fn apply_pointer(&mut self, mask: u8, x: u16, y: u16) -> Result<()> {
-        let (width, height) = self.dimensions()?;
-        if x >= width || y >= height {
+        let (width, height) = self.pointer_bounds()?;
+        if width == 0 || height == 0 {
             return Ok(());
         }
-        self.fake(MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)?;
+        let in_bounds = x < width && y < height;
+        if in_bounds {
+            // High-frequency pointer motion is flushed at the end of apply_input()
+            // without blocking on a per-event synchronous X11 round-trip.
+            self.connection
+                .xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, self.root, x as i16, y as i16, 0)?
+                .ignore_error();
+        }
+        // Out-of-bounds coordinates (e.g. during a display resize) still release
+        // held buttons so X11 can never stay stuck with a pressed mouse button.
+        let target_mask = if in_bounds { mask } else { self.buttons & mask };
         for index in 0..8 {
-            if (mask ^ self.buttons) & (1 << index) != 0 {
+            if (target_mask ^ self.buttons) & (1 << index) != 0 {
                 self.fake(
-                    if mask & (1 << index) != 0 {
+                    if target_mask & (1 << index) != 0 {
                         BUTTON_PRESS_EVENT
                     } else {
                         BUTTON_RELEASE_EVENT
@@ -419,7 +550,7 @@ impl Capture {
                 )?;
             }
         }
-        self.buttons = mask;
+        self.buttons = target_mask;
         Ok(())
     }
 
@@ -546,11 +677,18 @@ impl Capture {
                         .delete_property(self.window, self.atoms.property)?
                         .check()?;
                 }
-                Event::MappingNotify(_) => mapping_changed = true,
+                Event::MappingNotify(_) => {
+                    if self.pending_self_mapping_notifies > 0 {
+                        self.pending_self_mapping_notifies -= 1;
+                    } else {
+                        mapping_changed = true;
+                    }
+                }
                 _ => {}
             }
         }
         if mapping_changed {
+            self.scratch_bound.clear();
             let reply = self
                 .connection
                 .get_keyboard_mapping(
@@ -581,9 +719,24 @@ impl Desktop for Capture {
                 let damage = source.connection.generate_id()?;
                 source
                     .connection
-                    .damage_create(damage, source.root, ReportLevel::NON_EMPTY)?
+                    .damage_create(damage, source.root, ReportLevel::BOUNDING_BOX)?
                     .check()?;
                 source.damage = Some(damage);
+            }
+        }
+        if let Ok(ext) = source.connection.query_extension(b"MIT-SHM") {
+            if let Ok(ext_reply) = ext.reply() {
+                if ext_reply.present {
+                    if let Ok(ver) = source.connection.shm_query_version() {
+                        if let Ok(ver_reply) = ver.reply() {
+                            if ver_reply.major_version > 1
+                                || (ver_reply.major_version == 1 && ver_reply.minor_version >= 2)
+                            {
+                                source.shm_supported = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(Some(Box::new(source)))
@@ -592,19 +745,65 @@ impl Desktop for Capture {
         let Some(damage) = self.damage else {
             return Ok(true); // No DAMAGE extension: preserve normal frame rate.
         };
-        let mut changed = false;
-        // This is the separate frame-source connection, not the input or
-        // clipboard connection. NonEmpty coalesces rendering into one event.
-        for _ in 0..256 {
-            match self.connection.poll_for_event()? {
-                Some(Event::DamageNotify(event)) if event.damage == damage => changed = true,
-                Some(_) => {}
-                None => break,
-            }
-        }
+        let bounds = self.pointer_bounds()?;
+        let overflow = self.drain_damage(damage, bounds)?;
         // Some direct-rendering drivers under-report damage. Periodically
         // sample anyway; the optimization can never freeze the framebuffer.
-        Ok(changed || self.last_capture.elapsed() >= Duration::from_millis(500))
+        Ok(overflow
+            || self.dirty_area.is_some()
+            || self.last_capture.elapsed() >= Duration::from_secs(5))
+    }
+    fn dirty_region(&mut self, rect: Rect) -> Result<DirtyRegion> {
+        let Some(damage) = self.damage else {
+            return Ok(DirtyRegion::Full);
+        };
+        let bounds = self.pointer_bounds()?;
+        if self.drain_damage(damage, bounds)? {
+            self.dirty_area = None;
+            self.damage_precleared = false;
+            return Ok(DirtyRegion::Full);
+        }
+        if self.dirty_area.is_none() {
+            if self.last_capture.elapsed() >= Duration::from_secs(5) {
+                self.damage_precleared = false;
+                return Ok(DirtyRegion::Full);
+            }
+            return Ok(DirtyRegion::Unchanged);
+        }
+        // Periodically perform a full reconciliation capture so drivers that
+        // under-report direct rendering damage can never leave stale pixels,
+        // without forcing expensive full-screen readbacks every few seconds.
+        if self.last_full_capture.elapsed() >= Duration::from_secs(30) {
+            self.dirty_area = None;
+            self.damage_precleared = false;
+            return Ok(DirtyRegion::Full);
+        }
+        // Atomically clear server damage and sync before reading the final
+        // DamageNotify events so no drawing prior to this barrier is missed,
+        // while drawing after the barrier remains dirty for the next frame.
+        self.connection
+            .damage_subtract(damage, 0u32, 0u32)?
+            .check()?;
+        if self.drain_damage(damage, bounds)? {
+            self.dirty_area = None;
+            self.damage_precleared = true;
+            return Ok(DirtyRegion::Full);
+        }
+        let Some(bbox) = self.dirty_area.take() else {
+            self.damage_precleared = true;
+            return Ok(DirtyRegion::Full);
+        };
+        let Some(clamped) = intersect_rect(bbox, rect) else {
+            return Ok(DirtyRegion::Unchanged);
+        };
+        self.damage_precleared = true;
+        let dirty_pixels = u64::from(clamped.width) * u64::from(clamped.height);
+        let full_pixels = u64::from(rect.width) * u64::from(rect.height);
+        if dirty_pixels * 100 >= full_pixels * 65 {
+            Ok(DirtyRegion::Full)
+        } else {
+            Ok(DirtyRegion::Region(clamped))
+        }
     }
     fn cursor(&mut self) -> Result<Option<Cursor>> {
         cursor_reply(self.connection.xfixes_get_cursor_image()?.reply())
@@ -621,37 +820,117 @@ impl Desktop for Capture {
         if geometry.width > 8192 || geometry.height > 8192 {
             return Err(invalid("display exceeds capture limits").into());
         }
-        Ok((geometry.width, geometry.height))
+        let dims = (geometry.width, geometry.height);
+        self.cached_dimensions = Some((dims, Instant::now()));
+        Ok(dims)
     }
 
     fn capture(&mut self, rect: Rect) -> Result<Vec<u8>> {
-        let dimensions = self.dimensions()?;
+        let dimensions = match self.cached_dimensions {
+            Some((dims, at)) if at.elapsed() < Duration::from_millis(250) => dims,
+            _ => self.dimensions()?,
+        };
         let count = rect.validate(dimensions.0, dimensions.1)?;
+        let precleared = std::mem::replace(&mut self.damage_precleared, false);
         if let Some(damage) = self.damage {
-            // Clear BEFORE GetImage: drawing after this request remains dirty
-            // for the next sample, including drawing during a slow encode.
-            self.connection
-                .damage_subtract(damage, 0u32, 0u32)?
-                .check()?;
+            if !precleared {
+                // Clear BEFORE GetImage on the same FIFO X11 connection without
+                // a redundant sync round-trip: drawing after this request stays
+                // dirty for the next sample, including drawing during encode.
+                self.connection
+                    .damage_subtract(damage, 0u32, 0u32)?
+                    .ignore_error();
+                self.dirty_area = None;
+            }
         }
-        let image = self
-            .connection
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.root,
-                rect.x as i16,
-                rect.y as i16,
-                rect.width,
-                rect.height,
-                u32::MAX,
-            )?
-            .reply()?;
+        let (image_depth, image_data) = {
+            let root_depth = self
+                .connection
+                .setup()
+                .roots
+                .iter()
+                .find(|screen| screen.root == self.root)
+                .map(|screen| screen.root_depth)
+                .unwrap_or(24);
+            let shm_format = self
+                .connection
+                .setup()
+                .pixmap_formats
+                .iter()
+                .find(|format| format.depth == root_depth)
+                .copied();
+            let shm_result = if let Some(format) = shm_format {
+                let row_stride = (usize::from(rect.width) * usize::from(format.bits_per_pixel))
+                    .div_ceil(usize::from(format.scanline_pad))
+                    * usize::from(format.scanline_pad / 8);
+                let total_bytes = row_stride * usize::from(rect.height);
+                // Perform a single MIT-SHM readback per frame: under 100% CUDA
+                // load each shm_get_image waits on a GPU fence, so splitting a
+                // frame into 12 strips multiplies fence waits by 12x (158ms vs
+                // 1371ms+). One SHM readback keeps GPU stalls bounded and fast.
+                if let Some(seg) = self.ensure_shm(total_bytes)? {
+                    match self
+                        .connection
+                        .shm_get_image(
+                            self.root,
+                            rect.x as i16,
+                            rect.y as i16,
+                            rect.width,
+                            rect.height,
+                            u32::MAX,
+                            ImageFormat::Z_PIXMAP.into(),
+                            seg,
+                            0,
+                        )?
+                        .reply()
+                    {
+                        Ok(reply) if reply.depth == root_depth => {
+                            let mut buf = vec![0u8; total_bytes];
+                            if let Some(shm) = &self.shm {
+                                shm.file.read_exact_at(&mut buf, 0)?;
+                                Some((reply.depth, buf))
+                            } else {
+                                None
+                            }
+                        }
+                        Ok(_) | Err(_) => {
+                            self.shm_supported = false;
+                            if let Some(old) = self.shm.take() {
+                                let _ = self.connection.shm_detach(old.seg);
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(captured) = shm_result {
+                captured
+            } else {
+                let image = self
+                    .connection
+                    .get_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.root,
+                        rect.x as i16,
+                        rect.y as i16,
+                        rect.width,
+                        rect.height,
+                        u32::MAX,
+                    )?
+                    .reply()?;
+                (image.depth, image.data)
+            }
+        };
         let format = self
             .connection
             .setup()
             .pixmap_formats
             .iter()
-            .find(|format| format.depth == image.depth)
+            .find(|format| format.depth == image_depth)
             .ok_or_else(|| invalid("unknown capture depth"))?;
         if !matches!(format.bits_per_pixel, 16 | 24 | 32)
             || !matches!(format.scanline_pad, 8 | 16 | 32)
@@ -662,11 +941,15 @@ impl Desktop for Capture {
         let stride = (usize::from(rect.width) * usize::from(format.bits_per_pixel))
             .div_ceil(usize::from(format.scanline_pad))
             * usize::from(format.scanline_pad / 8);
-        if image.data.len() < stride * usize::from(rect.height) {
+        if image_data.len() < stride * usize::from(rect.height) {
             return Err(invalid("short X11 capture reply").into());
         }
         let big = self.connection.setup().image_byte_order == ImageOrder::MSB_FIRST;
-        self.last_capture = Instant::now();
+        let now = Instant::now();
+        self.last_capture = now;
+        if rect.x == 0 && rect.y == 0 && rect.width == dimensions.0 && rect.height == dimensions.1 {
+            self.last_full_capture = now;
+        }
         // Common X11 layout is already BGRX. Avoid three integer divisions per
         // pixel and a second full-screen allocation; normalize unused X bytes
         // so padding cannot masquerade as changed screen content.
@@ -679,11 +962,10 @@ impl Desktop for Capture {
                 self.visual.red_mask,
             ) == (0xff, 0xff00, 0xff0000)
         {
-            return normalized_bgrx(image.data, count);
+            return normalized_bgrx(image_data, count);
         }
         let mut result = Vec::with_capacity(count * 4);
-        for row in image
-            .data
+        for row in image_data
             .chunks_exact(stride)
             .take(usize::from(rect.height))
         {
@@ -717,12 +999,14 @@ impl Desktop for Capture {
         // XIM/fcitx may replay zero-interval XTest bursts asynchronously. Keep
         // the wire FIFO, including implicit Shift and scratch-keycode remaps,
         // without sleeping capture.
+        self.last_input = Instant::now();
         let events = self.keys.plan_key(down, keysym);
         self.input.push(events)?;
         self.apply_input()
     }
 
     fn pointer(&mut self, mask: u8, x: u16, y: u16) -> Result<()> {
+        self.last_input = Instant::now();
         self.input.push(vec![Input::Pointer { mask, x, y }])?;
         self.apply_input()
     }
@@ -741,7 +1025,12 @@ impl Desktop for Capture {
         if self.selection_pending && self.selection_at.elapsed() > Duration::from_secs(2) {
             self.selection_pending = false;
         }
-        if !self.selection_pending && self.clipboard_at.elapsed() >= Duration::from_millis(200) {
+        // Defer synchronous GetSelectionOwner RPCs while the user is actively
+        // typing/clicking so clipboard polling never stalls keyboard input.
+        if !self.selection_pending
+            && self.last_input.elapsed() >= Duration::from_millis(500)
+            && self.clipboard_at.elapsed() >= Duration::from_millis(750)
+        {
             self.clipboard_at = Instant::now();
             let owner = self
                 .connection
@@ -768,6 +1057,58 @@ impl Desktop for Capture {
         }
         Ok(changed)
     }
+}
+
+fn union_damage(current: Option<Rect>, area: Rectangle, bounds: (u16, u16)) -> Option<Rect> {
+    if area.width == 0 || area.height == 0 || bounds.0 == 0 || bounds.1 == 0 {
+        return current;
+    }
+    let x0 = i32::from(area.x).clamp(0, i32::from(bounds.0));
+    let y0 = i32::from(area.y).clamp(0, i32::from(bounds.1));
+    let x1 = (i32::from(area.x) + i32::from(area.width)).clamp(0, i32::from(bounds.0));
+    let y1 = (i32::from(area.y) + i32::from(area.height)).clamp(0, i32::from(bounds.1));
+    if x1 <= x0 || y1 <= y0 {
+        return current;
+    }
+    let next = Rect {
+        x: x0 as u16,
+        y: y0 as u16,
+        width: (x1 - x0) as u16,
+        height: (y1 - y0) as u16,
+    };
+    Some(match current {
+        None => next,
+        Some(prev) => {
+            let left = prev.x.min(next.x);
+            let top = prev.y.min(next.y);
+            let right = (u32::from(prev.x) + u32::from(prev.width))
+                .max(u32::from(next.x) + u32::from(next.width));
+            let bottom = (u32::from(prev.y) + u32::from(prev.height))
+                .max(u32::from(next.y) + u32::from(next.height));
+            Rect {
+                x: left,
+                y: top,
+                width: (right - u32::from(left)) as u16,
+                height: (bottom - u32::from(top)) as u16,
+            }
+        }
+    })
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let left = u32::from(a.x).max(u32::from(b.x));
+    let top = u32::from(a.y).max(u32::from(b.y));
+    let right = (u32::from(a.x) + u32::from(a.width)).min(u32::from(b.x) + u32::from(b.width));
+    let bottom = (u32::from(a.y) + u32::from(a.height)).min(u32::from(b.y) + u32::from(b.height));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(Rect {
+        x: left as u16,
+        y: top as u16,
+        width: (right - left) as u16,
+        height: (bottom - top) as u16,
+    })
 }
 
 fn normalized_bgrx(mut pixels: Vec<u8>, count: usize) -> Result<Vec<u8>> {
@@ -870,6 +1211,9 @@ impl Drop for Capture {
                 &empty,
             );
         }
+        if let Some(shm) = self.shm.take() {
+            let _ = self.connection.shm_detach(shm.seg);
+        }
         let _ = self.connection.destroy_window(self.window);
         let _ = self.connection.flush();
     }
@@ -942,6 +1286,83 @@ mod tests {
         assert_eq!(normalized, [1, 2, 3, 0, 17, 29, 41, 0]);
         assert!(normalized_bgrx(vec![0; 7], 2).is_err());
         assert!(normalized_bgrx(Vec::new(), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn damage_bounding_box_unions_clips_and_intersects_safely() {
+        let mut box_rect = None;
+        box_rect = union_damage(
+            box_rect,
+            Rectangle {
+                x: -10,
+                y: 20,
+                width: 50,
+                height: 30,
+            },
+            (3440, 1440),
+        );
+        assert_eq!(
+            box_rect,
+            Some(Rect {
+                x: 0,
+                y: 20,
+                width: 40,
+                height: 30,
+            })
+        );
+        box_rect = union_damage(
+            box_rect,
+            Rectangle {
+                x: 3400,
+                y: 1400,
+                width: 100,
+                height: 100,
+            },
+            (3440, 1440),
+        );
+        assert_eq!(
+            box_rect,
+            Some(Rect {
+                x: 0,
+                y: 20,
+                width: 3440,
+                height: 1420,
+            })
+        );
+        assert_eq!(
+            intersect_rect(
+                box_rect.unwrap(),
+                Rect {
+                    x: 100,
+                    y: 0,
+                    width: 200,
+                    height: 50,
+                }
+            ),
+            Some(Rect {
+                x: 100,
+                y: 20,
+                width: 200,
+                height: 30,
+            })
+        );
+        assert_eq!(
+            intersect_rect(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 10,
+                },
+                Rect {
+                    x: 20,
+                    y: 20,
+                    width: 10,
+                    height: 10,
+                }
+            ),
+            None
+        );
     }
 
     #[test]

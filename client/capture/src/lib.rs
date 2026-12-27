@@ -127,6 +127,16 @@ impl Rect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirtyRegion {
+    /// No pixel changes since the previous capture.
+    Unchanged,
+    /// Only this sub-rectangle (contained within the requested rect) changed.
+    Region(Rect),
+    /// Dirty bounds are unknown or a full refresh is required.
+    Full,
+}
+
 pub trait Desktop {
     fn dimensions(&mut self) -> Result<(u16, u16)>;
     fn capture(&mut self, rect: Rect) -> Result<Vec<u8>>;
@@ -142,6 +152,15 @@ pub trait Desktop {
     /// previous frame exists; cursor/input/clipboard polling stays independent.
     fn frame_changed(&mut self) -> Result<bool> {
         Ok(true)
+    }
+    /// Optional dirty-region hint for incremental captures. Backends that only
+    /// implement `frame_changed` retain full-or-unchanged capture behavior.
+    fn dirty_region(&mut self, _rect: Rect) -> Result<DirtyRegion> {
+        Ok(if self.frame_changed()? {
+            DirtyRegion::Full
+        } else {
+            DirtyRegion::Unchanged
+        })
     }
     /// An independent, local-only capture connection. Expensive pixel reads
     /// and encoding must not keep a pressed key down in the input loop.

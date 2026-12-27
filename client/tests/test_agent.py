@@ -188,6 +188,63 @@ class AgentTests(unittest.TestCase):
             self.assertTrue(agent.start_child.call_args.kwargs['capture'])
             self.assertFalse(agent.start_child.call_args.kwargs['critical'])
 
+    def test_stale_configured_display_recovers_to_live_local_session_only(self):
+        from pathlib import Path
+        import agent as agent_mod
+        with patch.object(agent_mod, '_local_display_socket', side_effect=lambda d, **_k: Path('/tmp/.X11-unix/X0') if d == ':0' else None), \
+                patch.object(agent_mod, '_safe_xauthority', side_effect=lambda p: p if p == '/run/user/1000/gdm/Xauthority' else None), \
+                patch.object(agent_mod, '_systemd_user_x11_env', return_value={'DISPLAY': ':0', 'XAUTHORITY': '/run/user/1000/gdm/Xauthority'}), \
+                patch.object(agent_mod, '_unique_owned_x11_display', return_value=None):
+            # Configured :1 is stale; live env :0 wins safely.
+            self.assertEqual(
+                agent_mod.resolve_x11_environment(
+                    {'display': ':1', 'xauthority': '/run/user/1000/gdm/Xauthority'},
+                    {'DISPLAY': ':0'},
+                ),
+                (':0', '/run/user/1000/gdm/Xauthority'),
+            )
+            # Even when agent process has no DISPLAY env, systemd user env :0 recovers.
+            self.assertEqual(
+                agent_mod.resolve_x11_environment(
+                    {'display': ':1', 'xauthority': '/stale-auth'},
+                    {},
+                ),
+                (':0', '/run/user/1000/gdm/Xauthority'),
+            )
+            # Remote TCP DISPLAY values are never accepted.
+            self.assertIsNone(agent_mod._local_display_socket('192.168.1.5:0'))
+
+    def test_net_helper_pkexec_failure_surfaces_bounded_user_error_not_silent_success(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            agent_bin = bundle / 'bin/remote-link-agent/remote-link-agent'
+            agent_bin.parent.mkdir(parents=True)
+            agent_bin.write_bytes(b'synthetic')
+            agent_bin.chmod(0o700)
+            agent = self.agent()
+            agent.fixture = bundle / 'client'
+            agent.configuration = {'display': ':0', 'xauthority': '/synthetic-only'}
+            agent._helper_running = Mock(return_value=False)
+
+            stale = Mock(returncode=1, stdout='', stderr='ValueError: 已有内网助手属于其他设备或授权服务器，拒绝覆盖身份\n/secret/path')
+            with patch('agent.Path.is_file', return_value=True), \
+                    patch('agent.subprocess.run', return_value=stale):
+                with self.assertRaises(Denied) as ctx:
+                    agent.ensure_helper_installed()
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertIn('旧安装残留的内网助手', ctx.exception.message)
+            self.assertNotIn('/secret/path', ctx.exception.message)
+
+            cancelled = Mock(returncode=126, stdout='', stderr='Error executing command as another user: Not authorized')
+            with patch('agent.Path.is_file', return_value=True), \
+                    patch('agent.subprocess.run', return_value=cancelled):
+                with self.assertRaises(Denied) as ctx:
+                    agent.ensure_helper_installed()
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertIn('未完成系统密码授权', ctx.exception.message)
+
     def test_capture_failure_ends_only_incoming_desktop_and_preserves_account(self):
         agent = self.agent()
         agent.auto_token, agent.lan = 'unit-memory-token', ('unit-lan',)

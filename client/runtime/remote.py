@@ -477,6 +477,7 @@ class Agent:
         class Proxy(socketserver.BaseRequestHandler):
             def handle(self):
                 try:
+                    self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     self.request.settimeout(5)
                     with agent.p2p.open_stream(grant['lease'], address) as upstream:
                         bridge_tcp(self.request, upstream, agent.closed)
@@ -563,6 +564,7 @@ class Agent:
         class Proxy(socketserver.BaseRequestHandler):
             def handle(self):
                 try:
+                    self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     address = self.request.getsockopt(socket.SOL_IP, 80, 16)  # SO_ORIGINAL_DST
                     port = struct.unpack("!H", address[2:4])[0]
                     host = socket.inet_ntoa(address[4:8])

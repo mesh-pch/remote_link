@@ -17,7 +17,9 @@ REASONS = frozenset(('local_stop', 'peer_end', 'invalid_peer_heartbeat',
     'peer_marker_not_open', 'peer_watch_failed', 'invalid_remote_description',
     'coordinator_revoked', 'connect_timeout', 'invalid_authorization',
     'viewer_cleanup', 'viewer_closed', 'viewer_signal', 'viewer_failed',
-    'local_stream_eof', 'local_stream_stalled', 'local_stream_cancelled', 'local_stream_error'))
+    'local_stream_eof', 'local_stream_stalled', 'local_stream_cancelled', 'local_stream_error',
+    'stream_peer_eof', 'stream_peer_close', 'stream_protocol_error',
+    'stream_local_eof', 'stream_local_io'))
 STATES = frozenset(('new', 'connecting', 'checking', 'connected', 'completed',
                     'disconnected', 'failed', 'closed'))
 

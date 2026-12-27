@@ -5,9 +5,12 @@ import threading
 import time
 
 HEARTBEAT_INTERVAL = 2.0
-HEARTBEAT_TIMEOUT = 10.0
+# Bounded peer liveness that survives brief WAN/Wi-Fi packet loss and
+# aiortc SCTP T3-rtx backoff when carrying bulk desktop frames, without leaving
+# a dead NAT mapping hanging silently for half a minute.
+HEARTBEAT_TIMEOUT = 20.0
 # A verified peer may choose session parameters before opening a desktop
-# stream. Still bounded; peer and native UI heartbeats retain their 10s limit.
+# stream. Still bounded; native UI heartbeats retain their 10s limit.
 DESKTOP_START_TIMEOUT = 120.0
 UI_TIMEOUT = 10.0
 

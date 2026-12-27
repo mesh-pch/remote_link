@@ -1,6 +1,6 @@
 use crate::{
-    invalid, operation_error, would_block_if_equal, Cursor, Desktop, Rect, Result, MAX_CLIPBOARD,
-    MAX_PIXELS,
+    invalid, operation_error, would_block_if_equal, Cursor, Desktop, DirtyRegion, Rect, Result,
+    MAX_CLIPBOARD, MAX_PIXELS,
 };
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
@@ -171,6 +171,7 @@ struct FrameJob {
     rect: Rect,
     dimensions: (u16, u16),
     incremental: bool,
+    poll_cursor: bool,
     generation: u64,
     pixel: PixelFormat,
     quality: Option<u8>,
@@ -182,9 +183,26 @@ struct Frame {
     pixels: Vec<u8>,
     unchanged: bool,
     encoded: Vec<u8>,
+    cursor: Option<Option<Cursor>>,
+    capture_elapsed: Duration,
+    tile_count: usize,
 }
 impl FrameJob {
+    fn poll_cursor_if_needed(
+        poll_cursor: bool,
+        source: &mut dyn Desktop,
+    ) -> Result<Option<Option<Cursor>>> {
+        if !poll_cursor {
+            return Ok(None);
+        }
+        source
+            .cursor()
+            .map(Some)
+            .map_err(|error| operation_error("cursor_shape", error))
+    }
+
     fn run(mut self, source: &mut dyn Desktop) -> Result<Frame> {
+        let started = Instant::now();
         let dimensions = source.dimensions()?;
         if dimensions != self.dimensions {
             self.previous.clear();
@@ -194,39 +212,53 @@ impl FrameJob {
                 pixels: Vec::new(),
                 unchanged: false,
                 encoded: Vec::new(),
+                cursor: None,
+                capture_elapsed: started.elapsed(),
+                tile_count: 0,
             });
         }
-        if self.incremental
-            && self.previous.len() == self.rect.validate(dimensions.0, dimensions.1)? * 4
-            && !source.frame_changed()?
-        {
-            // Move, do not clone, the last frame. Static desktops still return
-            // to the session loop for cursor updates and the bounded idle reply.
-            let pixels = std::mem::take(&mut self.previous);
-            return Ok(Frame {
-                job: self,
-                dimensions,
-                pixels,
-                unchanged: true,
-                encoded: Vec::new(),
-            });
+        let expected_len = self.rect.validate(dimensions.0, dimensions.1)? * 4;
+        if self.incremental && self.previous.len() == expected_len {
+            match source.dirty_region(self.rect)? {
+                DirtyRegion::Unchanged => {
+                    // Move, do not clone, the last frame. Static desktops still return
+                    // to the session loop for cursor updates and the bounded idle reply.
+                    let cursor = Self::poll_cursor_if_needed(self.poll_cursor, source)?;
+                    let pixels = std::mem::take(&mut self.previous);
+                    return Ok(Frame {
+                        job: self,
+                        dimensions,
+                        pixels,
+                        unchanged: true,
+                        encoded: Vec::new(),
+                        cursor,
+                        capture_elapsed: started.elapsed(),
+                        tile_count: 0,
+                    });
+                }
+                DirtyRegion::Region(dirty) => {
+                    return self.run_dirty_region(source, dimensions, dirty, started);
+                }
+                DirtyRegion::Full => {}
+            }
         }
         let pixels = source
             .capture(self.rect)
             .map_err(|error| operation_error("capture_frame", error))?;
-        if pixels.len() != self.rect.validate(dimensions.0, dimensions.1)? * 4 {
+        if pixels.len() != expected_len {
             return Err(invalid("invalid capture buffer").into());
         }
+        let cursor = Self::poll_cursor_if_needed(self.poll_cursor, source)?;
         let unchanged = pixels == self.previous;
-        let encoded = if self.incremental && unchanged {
-            Vec::new()
+        let (encoded, tile_count) = if self.incremental && unchanged {
+            (Vec::new(), 0)
         } else if let Some(quality) = self.quality {
-            jpeg_update(self.rect, &pixels, &self.previous, quality)?
+            jpeg_update_with_count(self.rect, &pixels, &self.previous, quality)?
         } else {
             let mut output = vec![0, 0, 0, 1];
             rectangle_header(&mut output, self.rect, 0);
             self.pixel.raw(&pixels, &mut output);
-            output
+            (output, 1)
         };
         // Do not retain two raw previous frames inside the pending result.
         self.previous.clear();
@@ -237,6 +269,108 @@ impl FrameJob {
             pixels,
             unchanged,
             encoded,
+            cursor,
+            capture_elapsed: started.elapsed(),
+            tile_count,
+        })
+    }
+
+    fn run_dirty_region(
+        mut self,
+        source: &mut dyn Desktop,
+        dimensions: (u16, u16),
+        dirty: Rect,
+        started: Instant,
+    ) -> Result<Frame> {
+        let rect = self.rect;
+        if dirty.x < rect.x
+            || dirty.y < rect.y
+            || u32::from(dirty.x) + u32::from(dirty.width)
+                > u32::from(rect.x) + u32::from(rect.width)
+            || u32::from(dirty.y) + u32::from(dirty.height)
+                > u32::from(rect.y) + u32::from(rect.height)
+        {
+            return Err(invalid("capture rectangle outside display bounds").into());
+        }
+        let sub_pixels = source
+            .capture(dirty)
+            .map_err(|error| operation_error("capture_frame", error))?;
+        if sub_pixels.len() != dirty.validate(dimensions.0, dimensions.1)? * 4 {
+            return Err(invalid("invalid capture buffer").into());
+        }
+        let cursor = Self::poll_cursor_if_needed(self.poll_cursor, source)?;
+        let rel_x = usize::from(dirty.x - rect.x);
+        let rel_y = usize::from(dirty.y - rect.y);
+        let dirty_w = usize::from(dirty.width);
+        let dirty_h = usize::from(dirty.height);
+        let full_stride = usize::from(rect.width) * 4;
+        let sub_stride = dirty_w * 4;
+        let tile_x0 = (rel_x / 128) * 128;
+        let tile_y0 = (rel_y / 128) * 128;
+        let tile_x1 = (rel_x + dirty_w).min(usize::from(rect.width));
+        let tile_y1 = (rel_y + dirty_h).min(usize::from(rect.height));
+
+        let mut changed_tiles = Vec::new();
+        for top in (tile_y0..tile_y1).step_by(128) {
+            let height = 128.min(usize::from(rect.height) - top);
+            let iy0 = top.max(rel_y);
+            let iy1 = (top + height).min(rel_y + dirty_h);
+            for left in (tile_x0..tile_x1).step_by(128) {
+                let width = 128.min(usize::from(rect.width) - left);
+                let ix0 = left.max(rel_x);
+                let ix1 = (left + width).min(rel_x + dirty_w);
+                let changed = (iy0..iy1).any(|row| {
+                    let prev_start = row * full_stride + ix0 * 4;
+                    let prev_end = row * full_stride + ix1 * 4;
+                    let sub_start = (row - rel_y) * sub_stride + (ix0 - rel_x) * 4;
+                    let sub_end = (row - rel_y) * sub_stride + (ix1 - rel_x) * 4;
+                    self.previous[prev_start..prev_end] != sub_pixels[sub_start..sub_end]
+                });
+                if changed {
+                    changed_tiles.push((left as u16, top as u16, width as u16, height as u16));
+                }
+            }
+        }
+        if changed_tiles.is_empty() {
+            let pixels = std::mem::take(&mut self.previous);
+            return Ok(Frame {
+                job: self,
+                dimensions,
+                pixels,
+                unchanged: true,
+                encoded: Vec::new(),
+                cursor,
+                capture_elapsed: started.elapsed(),
+                tile_count: 0,
+            });
+        }
+        for row in 0..dirty_h {
+            let dst_start = (rel_y + row) * full_stride + rel_x * 4;
+            let src_start = row * sub_stride;
+            self.previous[dst_start..dst_start + sub_stride]
+                .copy_from_slice(&sub_pixels[src_start..src_start + sub_stride]);
+        }
+        let (encoded, tile_count) = if let Some(quality) = self.quality {
+            (
+                encode_jpeg_tiles(rect, &self.previous, &changed_tiles, quality)?,
+                changed_tiles.len(),
+            )
+        } else {
+            let mut output = vec![0, 0, 0, 1];
+            rectangle_header(&mut output, dirty, 0);
+            self.pixel.raw(&sub_pixels, &mut output);
+            (output, 1)
+        };
+        let pixels = std::mem::take(&mut self.previous);
+        Ok(Frame {
+            job: self,
+            dimensions,
+            pixels,
+            unchanged: false,
+            encoded,
+            cursor,
+            capture_elapsed: started.elapsed(),
+            tile_count,
         })
     }
 }
@@ -295,7 +429,7 @@ impl FrameWorker {
             Err(TryRecvError::Empty) => {
                 if self
                     .started
-                    .is_some_and(|at| at.elapsed() > Duration::from_secs(30))
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(60))
                 {
                     return Err(invalid("stalled desktop peer").into());
                 }
@@ -335,12 +469,19 @@ pub struct Session<D: Desktop> {
     read_only: bool,
     last_frame: Instant,
     last_sent: Instant,
+    last_activity: Instant,
+    last_cursor_poll: Instant,
+    last_capture_elapsed: Duration,
+    heavy_motion_frames: u8,
+    needs_crisp_refresh: bool,
+    last_motion_at: Instant,
     pub output: Vec<u8>,
 }
 
 impl<D: Desktop> Session<D> {
     pub fn new(desktop: D, dimensions: (u16, u16)) -> Result<Self> {
         let frame_worker = desktop.frame_source()?.map(FrameWorker::new).transpose()?;
+        let now = Instant::now();
         Ok(Self {
             desktop,
             frame_worker,
@@ -355,10 +496,47 @@ impl<D: Desktop> Session<D> {
             cursor_position: None,
             clipboard: String::new(),
             read_only: false,
-            last_frame: Instant::now() - Duration::from_secs(1),
-            last_sent: Instant::now(),
+            last_frame: now - Duration::from_secs(1),
+            last_sent: now,
+            last_activity: now,
+            last_cursor_poll: now - Duration::from_secs(1),
+            last_capture_elapsed: Duration::ZERO,
+            heavy_motion_frames: 0,
+            needs_crisp_refresh: false,
+            last_motion_at: now - Duration::from_secs(1),
             output: Vec::new(),
         })
+    }
+
+    fn base_jpeg_quality(&self) -> Option<u8> {
+        self.encodings
+            .contains(&7)
+            .then(|| {
+                self.encodings
+                    .iter()
+                    .find(|encoding| (-32..=-23).contains(*encoding))
+                    .map(|encoding| (encoding + 32) as u8)
+            })
+            .flatten()
+    }
+
+    fn frame_interval(&self) -> Duration {
+        let idle = self.last_activity.elapsed();
+        let base = if idle < Duration::from_millis(500) {
+            Duration::from_millis(16)
+        } else if idle < Duration::from_secs(2) {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(50)
+        };
+        if self.last_capture_elapsed > Duration::from_millis(80) {
+            base.max(
+                (self.last_capture_elapsed / 4)
+                    .clamp(Duration::from_millis(24), Duration::from_millis(60)),
+            )
+        } else {
+            base
+        }
     }
 
     pub fn read_only(mut self) -> Self {
@@ -465,6 +643,8 @@ impl<D: Desktop> Session<D> {
                 self.format_generation += 1;
                 self.previous.clear();
                 self.cursor_serial = None;
+                self.heavy_motion_frames = 0;
+                self.needs_crisp_refresh = false;
             }
             2 => {
                 self.format_generation += 1;
@@ -483,6 +663,8 @@ impl<D: Desktop> Session<D> {
                 self.previous.clear();
                 self.cursor_serial = None;
                 self.cursor_position = None;
+                self.heavy_motion_frames = 0;
+                self.needs_crisp_refresh = false;
             }
             3 => {
                 let rect = Rect {
@@ -493,6 +675,9 @@ impl<D: Desktop> Session<D> {
                 };
                 if message[1] > 1 {
                     return Err(invalid("invalid incremental request").into());
+                }
+                if message[1] == 0 {
+                    self.last_activity = Instant::now();
                 }
                 rect.validate(self.dimensions.0, self.dimensions.1)?;
                 // A single outstanding update provides backpressure instead of
@@ -528,12 +713,14 @@ impl<D: Desktop> Session<D> {
                 if message[1] > 1 {
                     return Err(invalid("invalid key state").into());
                 }
+                self.last_activity = Instant::now();
                 self.desktop.key(message[1] != 0, u32be(&message[4..]))?;
             }
             5 => {
                 if self.read_only {
                     return Err(invalid("read-only session rejects pointer input").into());
                 }
+                self.last_activity = Instant::now();
                 self.desktop
                     .pointer(message[1], u16be(&message[2..]), u16be(&message[4..]))?;
             }
@@ -563,11 +750,14 @@ impl<D: Desktop> Session<D> {
                 self.notify_clipboard()?;
             }
         }
-        if !self.output.is_empty() || self.last_frame.elapsed() < Duration::from_millis(50) {
+        if !self.output.is_empty() {
             return Ok(());
         }
         if self.frame_worker.is_some() {
             return self.tick_async_frame();
+        }
+        if self.last_frame.elapsed() < self.frame_interval() {
+            return Ok(());
         }
         let Some((rect, incremental)) = self.request else {
             return Ok(());
@@ -668,11 +858,33 @@ impl<D: Desktop> Session<D> {
                     self.request = Some((rect, false));
                 }
                 self.previous.clear();
+                self.last_capture_elapsed = Duration::ZERO;
             } else if frame.dimensions != self.dimensions {
                 self.resize_frame(frame.dimensions)?;
                 return Ok(());
             } else {
-                let cursor = self.cursor_update()?;
+                self.last_capture_elapsed = frame.capture_elapsed;
+                self.last_frame = Instant::now();
+                let base_quality = self.base_jpeg_quality();
+                if !frame.unchanged && frame.tile_count >= 48 {
+                    self.heavy_motion_frames = self.heavy_motion_frames.saturating_add(1);
+                    self.last_motion_at = Instant::now();
+                } else if frame.unchanged || frame.tile_count < 24 {
+                    self.heavy_motion_frames = 0;
+                }
+                if !frame.unchanged {
+                    if let (Some(job_q), Some(base_q)) = (frame.job.quality, base_quality) {
+                        if job_q < base_q {
+                            self.needs_crisp_refresh = true;
+                        } else if !frame.job.incremental {
+                            self.needs_crisp_refresh = false;
+                        }
+                    }
+                }
+                let cursor = match frame.cursor {
+                    Some(cursor) => self.encode_cursor_update(cursor)?,
+                    None => vec![0; 4],
+                };
                 self.previous = frame.pixels;
                 self.previous_rect = Some(rect);
                 let replied = if frame.job.incremental && frame.unchanged {
@@ -684,6 +896,7 @@ impl<D: Desktop> Session<D> {
                         true
                     }
                 } else {
+                    self.last_activity = Instant::now();
                     let mut output = frame.encoded;
                     let rectangles = u16be(&output[2..])
                         .checked_add(u16be(&cursor[2..]))
@@ -702,35 +915,60 @@ impl<D: Desktop> Session<D> {
                 }
             }
         }
-        if !self.output.is_empty() || self.frame_worker.as_ref().unwrap().started.is_some() {
+        if !self.output.is_empty() {
+            return Ok(());
+        }
+        if self.frame_worker.as_ref().unwrap().started.is_some() {
+            // While the capture worker is waiting on a heavily loaded GPU,
+            // emit a 1-byte RFB Bell liveness pulse so a healthy P2P link does
+            // not falsely trigger the viewer's "连接中断，等待恢复" banner.
+            if self.last_sent.elapsed() >= Duration::from_secs(2) {
+                self.queue(&[2])?;
+                self.last_sent = Instant::now();
+            }
+            return Ok(());
+        }
+        if self.last_frame.elapsed() < self.frame_interval() {
             return Ok(());
         }
         let Some((rect, incremental)) = self.request else {
             return Ok(());
         };
-        let dimensions = self.desktop.dimensions()?;
-        if dimensions != self.dimensions {
-            self.resize_frame(dimensions)?;
-            return Ok(());
-        }
+        // FrameJob::run() queries source.dimensions() on the worker connection
+        // and reports any display resize back through frame.dimensions; avoid
+        // a redundant synchronous GetGeometry RPC on every idle tick.
+        let dimensions = self.dimensions;
         let same_rect = self.previous_rect == Some(rect);
+        let base_quality = self.base_jpeg_quality();
+        let crisp_refresh = self.needs_crisp_refresh
+            && self.heavy_motion_frames == 0
+            && self.last_motion_at.elapsed() >= Duration::from_millis(500)
+            && self.last_activity.elapsed() >= Duration::from_millis(350);
+        let effective_incremental = incremental && !crisp_refresh;
+        let effective_quality = base_quality.map(|quality| {
+            if !crisp_refresh && self.heavy_motion_frames >= 2 && quality > 3 {
+                quality.saturating_sub(3).max(3)
+            } else {
+                quality
+            }
+        });
+        let wants_cursor =
+            self.encodings.contains(&RICH_CURSOR) || self.encodings.contains(&POINTER_POS);
+        let poll_cursor = wants_cursor
+            && (self.cursor_serial.is_none()
+                || self.last_cursor_poll.elapsed() >= Duration::from_millis(80));
+        if poll_cursor {
+            self.last_cursor_poll = Instant::now();
+        }
         let job = FrameJob {
             rect,
             dimensions,
-            incremental,
+            incremental: effective_incremental,
+            poll_cursor,
             generation: self.format_generation,
             pixel: self.pixel,
-            quality: self
-                .encodings
-                .contains(&7)
-                .then(|| {
-                    self.encodings
-                        .iter()
-                        .find(|encoding| (-32..=-23).contains(*encoding))
-                        .map(|encoding| (encoding + 32) as u8)
-                })
-                .flatten(),
-            previous: if same_rect && incremental {
+            quality: effective_quality,
+            previous: if same_rect && effective_incremental {
                 std::mem::take(&mut self.previous)
             } else {
                 self.previous.clear();
@@ -770,20 +1008,31 @@ impl<D: Desktop> Session<D> {
         self.previous.clear();
         self.previous_rect = None;
         self.request = None;
+        self.heavy_motion_frames = 0;
+        self.needs_crisp_refresh = false;
         Ok(())
     }
 
     fn cursor_update(&mut self) -> Result<Vec<u8>> {
+        let shape = self.encodings.contains(&RICH_CURSOR);
+        let position = self.encodings.contains(&POINTER_POS);
+        if !shape && !position {
+            return Ok(vec![0; 4]);
+        }
+        let cursor = self
+            .desktop
+            .cursor()
+            .map_err(|error| operation_error("cursor_shape", error))?;
+        self.encode_cursor_update(cursor)
+    }
+
+    fn encode_cursor_update(&mut self, cursor: Option<Cursor>) -> Result<Vec<u8>> {
         let mut output = vec![0; 4];
         let shape = self.encodings.contains(&RICH_CURSOR);
         let position = self.encodings.contains(&POINTER_POS);
         if !shape && !position {
             return Ok(output);
         }
-        let cursor = self
-            .desktop
-            .cursor()
-            .map_err(|error| operation_error("cursor_shape", error))?;
         let serial = cursor.as_ref().map(|cursor| cursor.serial);
         let mut count = 0u16;
         if let Some(cursor) = &cursor {
@@ -878,10 +1127,178 @@ fn compact_length(target: &mut Vec<u8>, length: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn jpeg_update(rect: Rect, bgra: &[u8], previous: &[u8], quality: u8) -> Result<Vec<u8>> {
+fn jpeg_quality_level(quality: u8) -> u8 {
+    match quality {
+        0..=1 => 25,
+        2 => 32,
+        3 => 38,
+        4 => 45,
+        5 => 52,
+        6 => 58,
+        7 => 65,
+        8 => 75,
+        _ => 85,
+    }
+}
+
+/// Merge contiguous changed 128x128 tiles into up to 512x256 macro-rectangles
+/// on large updates (>= 16 changed tiles). Eliminates ~175 KiB of duplicated
+/// JPEG headers on 3440x1440 screens and keeps partial GPU uploads bounded
+/// without ever adding unchanged pixels or altering sparse tile updates.
+fn merge_changed_tiles(tiles: &[(u16, u16, u16, u16)]) -> Vec<(u16, u16, u16, u16)> {
+    if tiles.len() < 16 {
+        return tiles.to_vec();
+    }
+    let mut horiz: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(tiles.len() / 2);
+    for &(left, top, width, height) in tiles {
+        if let Some(last) = horiz.last_mut() {
+            if last.1 == top
+                && last.3 == height
+                && u32::from(last.0) + u32::from(last.2) == u32::from(left)
+                && u32::from(last.2) + u32::from(width) <= 512
+            {
+                last.2 += width;
+                continue;
+            }
+        }
+        horiz.push((left, top, width, height));
+    }
+    let mut merged: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(horiz.len());
+    let mut used = vec![false; horiz.len()];
+    for i in 0..horiz.len() {
+        if used[i] {
+            continue;
+        }
+        let (left, top, width, mut height) = horiz[i];
+        used[i] = true;
+        for j in (i + 1)..horiz.len() {
+            if used[j] {
+                continue;
+            }
+            let (nl, nt, nw, nh) = horiz[j];
+            if nt > top.saturating_add(height) {
+                break;
+            }
+            if nl == left
+                && nw == width
+                && u32::from(top) + u32::from(height) == u32::from(nt)
+                && u32::from(height) + u32::from(nh) <= 256
+            {
+                height += nh;
+                used[j] = true;
+            }
+        }
+        merged.push((left, top, width, height));
+    }
+    merged
+}
+
+fn encode_single_tile(
+    rect: Rect,
+    bgra: &[u8],
+    tile: (u16, u16, u16, u16),
+    quality: u8,
+    rgb: &mut Vec<u8>,
+) -> Result<(Rect, Vec<u8>)> {
+    let (left, top, width, height) = tile;
+    let stride = usize::from(rect.width) * 4;
+    rgb.clear();
+    rgb.reserve(usize::from(width) * usize::from(height) * 3);
+    for row in top..top + height {
+        let start = usize::from(row) * stride + usize::from(left) * 4;
+        let end = start + usize::from(width) * 4;
+        for pixel in bgra[start..end].as_chunks::<4>().0 {
+            rgb.extend([pixel[2], pixel[1], pixel[0]]);
+        }
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, jpeg_quality_level(quality)).encode(
+        rgb,
+        u32::from(width),
+        u32::from(height),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok((
+        Rect {
+            x: rect.x + left,
+            y: rect.y + top,
+            width,
+            height,
+        },
+        jpeg,
+    ))
+}
+
+fn encode_jpeg_tiles(
+    rect: Rect,
+    bgra: &[u8],
+    tiles: &[(u16, u16, u16, u16)],
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let effective_tiles = merge_changed_tiles(tiles);
+    let tiles = effective_tiles.as_slice();
     let mut result = vec![0; 4];
     let mut count = 0u16;
+    let encoded_tiles: Vec<(Rect, Vec<u8>)> = if tiles.len() <= 4 {
+        let mut rgb = Vec::with_capacity(128 * 128 * 3);
+        let mut out = Vec::with_capacity(tiles.len());
+        for &tile in tiles {
+            out.push(encode_single_tile(rect, bgra, tile, quality, &mut rgb)?);
+        }
+        out
+    } else {
+        let workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(tiles.len());
+        let chunk_size = tiles.len().div_ceil(workers);
+        let chunks: Result<Vec<Vec<(Rect, Vec<u8>)>>> = thread::scope(|scope| {
+            let handles: Vec<_> = tiles
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> Result<Vec<(Rect, Vec<u8>)>> {
+                        let mut rgb = Vec::with_capacity(128 * 128 * 3);
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &tile in chunk {
+                            out.push(encode_single_tile(rect, bgra, tile, quality, &mut rgb)?);
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| invalid("jpeg tile worker panicked"))??;
+                merged.push(part);
+            }
+            Ok(merged)
+        });
+        chunks?.into_iter().flatten().collect()
+    };
+    for (tile_rect, jpeg) in encoded_tiles {
+        rectangle_header(&mut result, tile_rect, 7);
+        result.push(0x90);
+        compact_length(&mut result, jpeg.len())?;
+        result.extend(jpeg);
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid("too many tiles"))?;
+    }
+    result[2..4].copy_from_slice(&count.to_be_bytes());
+    Ok(result)
+}
+
+fn jpeg_update_with_count(
+    rect: Rect,
+    bgra: &[u8],
+    previous: &[u8],
+    quality: u8,
+) -> Result<(Vec<u8>, usize)> {
     let stride = usize::from(rect.width) * 4;
+    let mut tiles = Vec::new();
     for top in (0..rect.height).step_by(128) {
         for left in (0..rect.width).step_by(128) {
             let width = 128.min(rect.width - left);
@@ -892,46 +1309,17 @@ fn jpeg_update(rect: Rect, bgra: &[u8], previous: &[u8], quality: u8) -> Result<
                     let end = start + usize::from(width) * 4;
                     bgra[start..end] != previous[start..end]
                 });
-            if !changed {
-                continue;
+            if changed {
+                tiles.push((left, top, width, height));
             }
-            // A blinking caret must not allocate/convert RGB for every other
-            // tile of a large screen. Encode only the tiles that changed.
-            let mut rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
-            for row in top..top + height {
-                let start = usize::from(row) * stride + usize::from(left) * 4;
-                let end = start + usize::from(width) * 4;
-                for pixel in bgra[start..end].as_chunks::<4>().0 {
-                    rgb.extend([pixel[2], pixel[1], pixel[0]]);
-                }
-            }
-            let mut jpeg = Vec::new();
-            JpegEncoder::new_with_quality(&mut jpeg, 35 + quality.min(9) * 6).encode(
-                &rgb,
-                u32::from(width),
-                u32::from(height),
-                ExtendedColorType::Rgb8,
-            )?;
-            rectangle_header(
-                &mut result,
-                Rect {
-                    x: rect.x + left,
-                    y: rect.y + top,
-                    width,
-                    height,
-                },
-                7,
-            );
-            result.push(0x90);
-            compact_length(&mut result, jpeg.len())?;
-            result.extend(jpeg);
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| invalid("too many tiles"))?;
         }
     }
-    result[2..4].copy_from_slice(&count.to_be_bytes());
-    Ok(result)
+    let tile_count = tiles.len();
+    Ok((encode_jpeg_tiles(rect, bgra, &tiles, quality)?, tile_count))
+}
+
+fn jpeg_update(rect: Rect, bgra: &[u8], previous: &[u8], quality: u8) -> Result<Vec<u8>> {
+    Ok(jpeg_update_with_count(rect, bgra, previous, quality)?.0)
 }
 
 #[cfg(target_os = "linux")]
@@ -958,14 +1346,19 @@ pub fn serve_with_access(
     let mut written = 0;
     let mut last_progress = Instant::now();
     loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(length) => {
-                input.extend_from_slice(&buffer[..length]);
-                last_progress = Instant::now();
+        for _ in 0..32 {
+            match stream.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(length) => {
+                    input.extend_from_slice(&buffer[..length]);
+                    last_progress = Instant::now();
+                    if input.len() > MAX_CLIPBOARD + 65536 {
+                        return Err(invalid("RFB input limit").into());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error.into()),
         }
         for _ in 0..128 {
             let Some(size) = message_size(&input)? else {
@@ -983,20 +1376,20 @@ pub fn serve_with_access(
             last_progress = Instant::now();
         }
         session.tick()?;
-        if written < session.output.len() {
+        while written < session.output.len() {
             match stream.write(&session.output[written..]) {
                 Ok(0) => return Ok(()),
                 Ok(length) => {
                     written += length;
                     last_progress = Instant::now();
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             }
-            if written == session.output.len() {
-                session.output.clear();
-                written = 0;
-            }
+        }
+        if written == session.output.len() && !session.output.is_empty() {
+            session.output.clear();
+            written = 0;
         }
         if desktop_backlog_stalled(
             !input.is_empty(),
@@ -1005,7 +1398,19 @@ pub fn serve_with_access(
         ) {
             return Err(invalid("stalled desktop peer").into());
         }
-        std::thread::sleep(Duration::from_millis(4));
+        let pending_io = !input.is_empty() || written < session.output.len();
+        let active = session
+            .frame_worker
+            .as_ref()
+            .is_some_and(|worker| worker.started.is_some());
+        let sleep_ms = if pending_io {
+            1
+        } else if active || session.last_activity.elapsed() < Duration::from_secs(1) {
+            3
+        } else {
+            8
+        };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 }
 
@@ -1066,6 +1471,7 @@ mod tests {
             },
             dimensions: (800, 600),
             incremental,
+            poll_cursor: false,
             generation: 0,
             pixel: PixelFormat::parse(&PIXEL_FORMAT).unwrap(),
             quality: Some(7),
@@ -1085,6 +1491,101 @@ mod tests {
         let changed = job(forced.pixels, true).run(&mut screen).unwrap();
         assert_eq!(screen.captures, 3);
         assert!(!changed.unchanged && !changed.encoded.is_empty());
+    }
+
+    #[test]
+    fn dirty_region_captures_only_subrect_and_patches_previous_in_place() {
+        struct RegionScreen {
+            dirty: DirtyRegion,
+            captured: Vec<Rect>,
+            fill: [u8; 4],
+        }
+        impl Desktop for RegionScreen {
+            fn dimensions(&mut self) -> Result<(u16, u16)> {
+                Ok((512, 256))
+            }
+            fn dirty_region(&mut self, _rect: Rect) -> Result<DirtyRegion> {
+                Ok(self.dirty)
+            }
+            fn capture(&mut self, rect: Rect) -> Result<Vec<u8>> {
+                self.captured.push(rect);
+                Ok(self.fill.repeat(rect.validate(512, 256)?))
+            }
+            fn key(&mut self, _: bool, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn pointer(&mut self, _: u8, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn set_clipboard(&mut self, _: String) -> Result<()> {
+                Ok(())
+            }
+            fn clipboard_changed(&mut self) -> Result<Option<String>> {
+                Ok(None)
+            }
+        }
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 256,
+        };
+        let sub = Rect {
+            x: 260,
+            y: 130,
+            width: 20,
+            height: 20,
+        };
+        let mut screen = RegionScreen {
+            dirty: DirtyRegion::Full,
+            captured: Vec::new(),
+            fill: [10, 20, 30, 0],
+        };
+        let first = FrameJob {
+            rect: full,
+            dimensions: (512, 256),
+            incremental: false,
+            poll_cursor: false,
+            generation: 0,
+            pixel: PixelFormat::parse(&PIXEL_FORMAT).unwrap(),
+            quality: Some(7),
+            previous: Vec::new(),
+        }
+        .run(&mut screen)
+        .unwrap();
+        assert_eq!(screen.captured, vec![full]);
+        assert_eq!(u16be(&first.encoded[2..]), 8); // 4x2 tiles, parallel path (>4 tiles)
+
+        let storage = first.pixels.as_ptr();
+        screen.dirty = DirtyRegion::Region(sub);
+        screen.fill = [200, 150, 100, 0];
+        let patched = FrameJob {
+            rect: full,
+            dimensions: (512, 256),
+            incremental: true,
+            poll_cursor: false,
+            generation: 0,
+            pixel: PixelFormat::parse(&PIXEL_FORMAT).unwrap(),
+            quality: Some(7),
+            previous: first.pixels,
+        }
+        .run(&mut screen)
+        .unwrap();
+        assert_eq!(screen.captured, vec![full, sub]);
+        assert_eq!(
+            patched.pixels.as_ptr(),
+            storage,
+            "dirty patch mutates previous buffer in place"
+        );
+        assert!(!patched.unchanged);
+        assert_eq!(u16be(&patched.encoded[2..]), 1);
+        assert_eq!(
+            (u16be(&patched.encoded[4..]), u16be(&patched.encoded[6..])),
+            (256, 128)
+        );
+        let idx = (130 * 512 + 260) * 4;
+        assert_eq!(&patched.pixels[idx..idx + 4], &[200, 150, 100, 0]);
+        assert_eq!(&patched.pixels[0..4], &[10, 20, 30, 0]);
     }
 
     #[test]
@@ -1514,5 +2015,248 @@ mod tests {
         message.extend_from_slice(&(PROVIDE | TEXT).to_be_bytes());
         message.extend(compressed);
         assert!(session.handle(&message).is_err());
+    }
+
+    #[test]
+    fn async_cursor_polls_on_worker_thread_and_never_on_input_thread() {
+        struct AsyncCursorScreen {
+            is_worker: bool,
+            main_cursor_calls: Arc<AtomicUsize>,
+            worker_cursor_calls: Arc<AtomicUsize>,
+            cursor: Arc<Mutex<Option<Cursor>>>,
+        }
+        impl Desktop for AsyncCursorScreen {
+            fn dimensions(&mut self) -> Result<(u16, u16)> {
+                Ok((128, 128))
+            }
+            fn capture(&mut self, rect: Rect) -> Result<Vec<u8>> {
+                Ok([10, 20, 30, 0].repeat(rect.validate(128, 128)?))
+            }
+            fn key(&mut self, _: bool, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn pointer(&mut self, _: u8, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn set_clipboard(&mut self, _: String) -> Result<()> {
+                Ok(())
+            }
+            fn clipboard_changed(&mut self) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn cursor(&mut self) -> Result<Option<Cursor>> {
+                if self.is_worker {
+                    self.worker_cursor_calls.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.main_cursor_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(self.cursor.lock().unwrap().clone())
+            }
+            fn frame_source(&self) -> Result<Option<Box<dyn Desktop + Send>>> {
+                Ok(Some(Box::new(Self {
+                    is_worker: true,
+                    main_cursor_calls: self.main_cursor_calls.clone(),
+                    worker_cursor_calls: self.worker_cursor_calls.clone(),
+                    cursor: self.cursor.clone(),
+                })))
+            }
+        }
+        let main_calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let cursor = Arc::new(Mutex::new(Some(test_cursor())));
+        let mut session = Session::new(
+            AsyncCursorScreen {
+                is_worker: false,
+                main_cursor_calls: main_calls.clone(),
+                worker_cursor_calls: worker_calls.clone(),
+                cursor,
+            },
+            (128, 128),
+        )
+        .unwrap();
+        let mut encodings = vec![2, 0, 0, 2];
+        encodings.extend_from_slice(&RICH_CURSOR.to_be_bytes());
+        encodings.extend_from_slice(&POINTER_POS.to_be_bytes());
+        session.handle(&encodings).unwrap();
+        session.handle(&[3, 0, 0, 0, 0, 0, 0, 128, 0, 128]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.output.is_empty() && Instant::now() < deadline {
+            session.tick().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(u16be(&session.output[2..]), 3); // raw rect + RICH_CURSOR + POINTER_POS
+        assert_eq!(main_calls.load(Ordering::SeqCst), 0);
+        assert!(worker_calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn adaptive_frame_interval_backs_off_under_slow_xorg_capture() {
+        let mut session = Session::new(Screen::default(), (800, 600)).unwrap();
+        session.last_activity = Instant::now();
+        session.last_capture_elapsed = Duration::from_millis(5);
+        assert_eq!(session.frame_interval(), Duration::from_millis(16));
+        session.last_capture_elapsed = Duration::from_millis(160);
+        assert_eq!(session.frame_interval(), Duration::from_millis(40));
+        session.last_capture_elapsed = Duration::from_millis(500);
+        assert_eq!(session.frame_interval(), Duration::from_millis(60));
+    }
+
+    #[test]
+    fn merge_changed_tiles_coalesces_large_updates_and_preserves_sparse_tiles() {
+        // Sparse (<16 tiles) remains untouched.
+        let sparse = vec![(0, 0, 128, 128), (128, 0, 128, 128)];
+        assert_eq!(merge_changed_tiles(&sparse), sparse);
+
+        // Full 3440x1440 (27x12 = 324 tiles) merges cleanly into 7x6 = 42 rects.
+        let mut full = Vec::new();
+        for top in (0u16..1440).step_by(128) {
+            for left in (0u16..3440).step_by(128) {
+                full.push((left, top, 128.min(3440 - left), 128.min(1440 - top)));
+            }
+        }
+        assert_eq!(full.len(), 324);
+        let merged = merge_changed_tiles(&full);
+        assert_eq!(merged.len(), 42);
+        let area: u64 = merged.iter().map(|&(_, _, w, h)| u64::from(w) * u64::from(h)).sum();
+        assert_eq!(area, 3440u64 * 1440);
+    }
+
+    #[test]
+    fn slow_capture_emits_bell_keepalive_without_dropping_pending_frame() {
+        let (entered, ready) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        let source = SlowFrame {
+            entered,
+            release: Arc::new(Mutex::new(gate)),
+            first: Arc::new(AtomicBool::new(true)),
+            keys: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut session = Session::new(source, (800, 600)).unwrap();
+        session.handle(&[3, 0, 0, 0, 0, 0, 0, 40, 0, 40]).unwrap();
+        session.tick().unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Simulate 2.5s elapsed while worker is blocked on GPU readback.
+        session.last_sent = Instant::now() - Duration::from_millis(2500);
+        session.tick().unwrap();
+        assert_eq!(session.output, vec![2], "1-byte RFB Bell liveness pulse");
+        session.output.clear();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.output.is_empty() && Instant::now() < deadline {
+            session.tick().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(session.output[0], 0, "actual framebuffer update still arrives");
+        assert_eq!(session.output.len(), 16 + 40 * 40 * 4);
+    }
+
+    #[test]
+    fn dynamic_motion_quality_steps_down_during_scroll_and_refreshes_crisp_on_settle() {
+        struct MotionScreen {
+            frame_id: Arc<AtomicUsize>,
+            moving: Arc<AtomicBool>,
+        }
+        impl Desktop for MotionScreen {
+            fn dimensions(&mut self) -> Result<(u16, u16)> {
+                Ok((1280, 768)) // 10 x 6 = 60 tiles
+            }
+            fn capture(&mut self, rect: Rect) -> Result<Vec<u8>> {
+                let id = if self.moving.load(Ordering::SeqCst) {
+                    self.frame_id.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    self.frame_id.load(Ordering::SeqCst)
+                };
+                let count = rect.validate(1280, 768)?;
+                // Textured gradient pattern so JPEG size clearly depends on quality.
+                let mut buf = Vec::with_capacity(count * 4);
+                for idx in 0..count {
+                    let x = (idx % usize::from(rect.width)) as u8;
+                    let y = (idx / usize::from(rect.width)) as u8;
+                    let v = x.wrapping_mul(13).wrapping_add(y.wrapping_mul(29)).wrapping_add((id * 37) as u8);
+                    buf.extend_from_slice(&[v, v ^ 0x55, v.wrapping_mul(3), 0]);
+                }
+                Ok(buf)
+            }
+            fn key(&mut self, _: bool, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn pointer(&mut self, _: u8, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn set_clipboard(&mut self, _: String) -> Result<()> {
+                Ok(())
+            }
+            fn clipboard_changed(&mut self) -> Result<Option<String>> {
+                Ok(None)
+            }
+            fn frame_source(&self) -> Result<Option<Box<dyn Desktop + Send>>> {
+                Ok(Some(Box::new(Self {
+                    frame_id: self.frame_id.clone(),
+                    moving: self.moving.clone(),
+                })))
+            }
+        }
+        let moving = Arc::new(AtomicBool::new(true));
+        let mut session = Session::new(
+            MotionScreen {
+                frame_id: Arc::new(AtomicUsize::new(0)),
+                moving: moving.clone(),
+            },
+            (1280, 768),
+        )
+        .unwrap();
+        // Negotiate Tight (7) + quality 7 (-25).
+        let mut encodings = vec![2, 0, 0, 2];
+        encodings.extend_from_slice(&7i32.to_be_bytes());
+        encodings.extend_from_slice(&(-25i32).to_be_bytes());
+        session.handle(&encodings).unwrap();
+
+        let mut sizes = Vec::new();
+        for incremental in [0u8, 1, 1] {
+            session.output.clear();
+            session.last_frame = Instant::now() - Duration::from_secs(1);
+            session
+                .handle(&[3, incremental, 0, 0, 0, 0, 5, 0, 3, 0])
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while session.output.is_empty() && Instant::now() < deadline {
+                session.tick().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!session.output.is_empty());
+            sizes.push(session.output.len());
+        }
+        // Frame 3 ran with stepped-down motion quality (smaller than Frame 1) and armed crisp refresh.
+        assert!(sizes[2] < sizes[0], "motion quality should shrink frame: {sizes:?}");
+        assert!(session.needs_crisp_refresh);
+
+        // Stop motion: next incremental frame detects settle, then after 250ms triggers crisp full refresh.
+        moving.store(false, Ordering::SeqCst);
+        session.output.clear();
+        session.last_frame = Instant::now() - Duration::from_secs(1);
+        session.handle(&[3, 1, 0, 0, 0, 0, 5, 0, 3, 0]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.heavy_motion_frames > 0 && Instant::now() < deadline {
+            session.tick().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(session.heavy_motion_frames, 0);
+        assert!(session.needs_crisp_refresh);
+
+        session.last_motion_at = Instant::now() - Duration::from_millis(600);
+        session.last_activity = Instant::now() - Duration::from_millis(600);
+        session.last_frame = Instant::now() - Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.output.is_empty() && Instant::now() < deadline {
+            session.tick().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!session.needs_crisp_refresh);
+        assert!(
+            session.output.len() > sizes[2],
+            "crisp settle refresh should restore full quality ({} vs {})",
+            session.output.len(),
+            sizes[2]
+        );
     }
 }

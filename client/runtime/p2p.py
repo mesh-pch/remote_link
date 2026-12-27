@@ -22,6 +22,11 @@ from wire import DESKTOP_MODES
 
 CHUNK = 16384
 WINDOW = 262144
+MAX_WINDOW = 1048576
+SCTP_BUFFER_LIMIT = 131072
+DESKTOP_MAX_CWND = 98304
+DESKTOP_CONGESTED_CWND = 49152
+DESKTOP_CONGESTED_RTT_MS = 100.0
 MAX_STREAMS = 32
 PROTOCOL = "remote-link/tcp-v1"
 _ICE_PACING_GATE = contextvars.ContextVar('_rl_ice_pacing_gate', default=None)
@@ -270,14 +275,42 @@ def incoming_desktop_ready(agent):
     return bool(getattr(agent, "auto_token", None) and callable(desktop_ok) and desktop_ok())
 
 
-def reachable_description(sdp, physical_network=None):
+def sdp_srflx_ips(sdp):
+    """Return public IPv4 srflx addresses advertised in a verified SDP."""
+    private_blocks = (
+        ipaddress.ip_network('10.0.0.0/8'),
+        ipaddress.ip_network('172.16.0.0/12'),
+        ipaddress.ip_network('192.168.0.0/16'),
+    )
+    ips = set()
+    for line in (sdp or '').splitlines():
+        fields = line.split()
+        if line.startswith('a=candidate:') and len(fields) >= 8 and \
+                fields[2].lower() == 'udp' and fields[7] == 'srflx':
+            try:
+                address = ipaddress.IPv4Address(fields[4])
+            except ValueError:
+                continue
+            if address.is_loopback or address.is_link_local or \
+                    address.is_multicast or address.is_unspecified or \
+                    any(address in block for block in private_blocks):
+                continue
+            ips.add(str(address))
+    return ips
+
+
+def reachable_description(sdp, physical_network=None, local_srflx_ips=None):
     """Prune off-LAN private host candidates AFTER signature verification.
 
     Never send checks for the peer's unrelated LAN through the home router,
-    creating needless CGNAT mappings. Same-physical-LAN candidates stay usable.
+    creating needless CGNAT mappings. Same-physical-LAN candidates stay usable,
+    and peers sharing the same public srflx IP (multi-VLAN office/campus NAT
+    without hairpinning) keep private host candidates for direct inter-VLAN P2P.
     This does not nominate a pair or add any unadvertised address.
     """
     if physical_network is None or ' typ srflx' not in sdp:
+        return sdp
+    if local_srflx_ips and (sdp_srflx_ips(sdp) & set(local_srflx_ips)):
         return sdp
     output = []
     for line in sdp.splitlines():
@@ -290,6 +323,15 @@ def reachable_description(sdp, physical_network=None):
     return '\r\n'.join(output) + '\r\n'
 
 
+def _negotiated_window(value):
+    window = value.get("window")
+    if window is None:
+        return WINDOW
+    if type(window) is not int or not WINDOW <= window <= MAX_WINDOW:
+        raise ValueError("接收窗口无效")
+    return window
+
+
 class Bridge:
     def __init__(self, link, channel, outgoing=False):
         self.link, self.channel, self.outgoing = link, channel, outgoing
@@ -297,7 +339,9 @@ class Bridge:
         self.ready, self.opened, self.flow = asyncio.Event(), asyncio.Event(), asyncio.Event()
         # Byte credit is the memory bound. Allow small TCP frames without
         # exhausting a queue sized only for full 16 KiB chunks.
-        self.queue = asyncio.Queue(maxsize=1025)  # <= 1024 frames plus one FIN
+        self.queue = asyncio.Queue(maxsize=4097)  # <= 4096 frames plus one FIN
+        self.send_window = WINDOW
+        self.receive_window = WINDOW
         self.credit = 0
         self.receive_credit = WINDOW
         self.closed = False
@@ -305,7 +349,9 @@ class Bridge:
         self.started = False
         self.error = None
         self.read_done = self.peer_eof = self.write_done = self.eof_ack = False
-        channel.bufferedAmountLowThreshold = WINDOW // 2
+        # Cap SCTP queue depth below the negotiated credit window so bulk
+        # video frames do not starve heartbeats or input in aiortc's FIFO.
+        channel.bufferedAmountLowThreshold = SCTP_BUFFER_LIMIT // 2
 
         @channel.on("open")
         def on_open():
@@ -337,20 +383,23 @@ class Bridge:
                 elif op == "ready" and self.outgoing and not self.ready.is_set():
                     if value.get("credit") != WINDOW:
                         raise ValueError("接收窗口无效")
-                    self.credit = WINDOW
+                    negotiated = _negotiated_window(value)
+                    self.send_window = self.receive_window = negotiated
+                    self.credit = negotiated
+                    self.receive_credit = negotiated
                     self.ready.set()
                     self.flow.set()
                     if hasattr(self.link, 'stream_opened'):
                         self.link.stream_opened()
                 elif op == "credit" and self.ready.is_set():
                     size = value.get("bytes")
-                    if type(size) is not int or not 0 < size <= WINDOW or self.credit + size > WINDOW:
+                    if type(size) is not int or not 0 < size <= self.send_window or self.credit + size > self.send_window:
                         raise ValueError("流控窗口无效")
                     self.credit += size
                     self.flow.set()
                 elif op == "eof" and self.ready.is_set() and not self.peer_eof:
                     if getattr(self.link, 'mode', None) in DESKTOP_MODES:
-                        self.close()
+                        self.close(reason="stream_peer_eof")
                         return
                     self.peer_eof = True
                     self.queue.put_nowait(None)
@@ -358,11 +407,11 @@ class Bridge:
                     self.eof_ack = True
                     self.finish()
                 elif op == "close":
-                    self.close()
+                    self.close(reason="stream_peer_close")
                 else:
                     raise ValueError("数据通道状态无效")
             except (ValueError, TypeError, asyncio.QueueFull):
-                self.close("P2P 数据通道协议错误")
+                self.close("P2P 数据通道协议错误", reason="stream_protocol_error")
 
         if channel.readyState == "open":
             self.opened.set()
@@ -373,7 +422,7 @@ class Bridge:
         task.add_done_callback(self.tasks.discard)
         return task
 
-    def close(self, error=None):
+    def close(self, error=None, reason=None):
         if self.closed:
             return
         self.closed = True
@@ -391,7 +440,10 @@ class Bridge:
             task.cancel()
         self.link.bridges.discard(self)
         if hasattr(self.link, 'stream_closed'):
-            self.link.stream_closed()
+            try:
+                self.link.stream_closed(reason)
+            except TypeError:
+                self.link.stream_closed()
 
     def finish(self):
         # A TCP FIN does not mean the reverse stream has finished. Wait for
@@ -403,6 +455,7 @@ class Bridge:
         try:
             if message.get("credit") != WINDOW:
                 raise ValueError("接收窗口无效")
+            negotiated = _negotiated_window(message)
             grant = await asyncio.to_thread(self.link.engine.agent.rpc, "check", lease=self.link.lease)
             if not grant["incoming"] or grant["mode"] != self.link.mode or grant["device_key"] != self.link.peer_key:
                 raise ValueError("连接授权已撤销")
@@ -431,8 +484,13 @@ class Bridge:
             if self.closed:
                 self.writer.close()
                 return
-            self.credit = WINDOW
-            self.channel.send(json.dumps({"op": "ready", "credit": WINDOW}))
+            self.send_window = self.receive_window = negotiated
+            self.credit = negotiated
+            self.receive_credit = negotiated
+            reply = {"op": "ready", "credit": WINDOW}
+            if negotiated > WINDOW:
+                reply["window"] = negotiated
+            self.channel.send(json.dumps(reply))
             self.ready.set()
             self.flow.set()
             self.link.stream_opened()
@@ -448,7 +506,7 @@ class Bridge:
             await asyncio.wait_for(self.opened.wait(), 10)
             if self.closed:
                 raise ConnectionError("P2P 通道已关闭")
-            message = {"op": "open", "credit": WINDOW}
+            message = {"op": "open", "credit": WINDOW, "window": MAX_WINDOW}
             if address is not None:
                 message.update(host=address[0], port=address[1])
             self.channel.send(json.dumps(message))
@@ -466,15 +524,18 @@ class Bridge:
     async def read_tcp(self):
         try:
             while not self.closed:
-                while not self.closed and (self.credit == 0 or self.channel.bufferedAmount > WINDOW):
+                while not self.closed and (self.credit == 0 or self.channel.bufferedAmount > SCTP_BUFFER_LIMIT):
                     self.flow.clear()
-                    await self.flow.wait()
+                    try:
+                        await asyncio.wait_for(self.flow.wait(), 0.25)
+                    except asyncio.TimeoutError:
+                        pass
                 if self.closed:
                     break
                 data = await self.reader.read(min(CHUNK, self.credit))
                 if not data:
                     if getattr(self.link, 'mode', None) in DESKTOP_MODES:
-                        self.close()
+                        self.close(reason="stream_local_eof")
                         return
                     self.read_done = True
                     self.channel.send(json.dumps({"op": "eof"}))
@@ -484,7 +545,7 @@ class Bridge:
                 self.channel.send(data)
                 self.link.sent += len(data)
         except (OSError, ConnectionError):
-            self.close("本机连接已中断")
+            self.close("本机连接已中断", reason="stream_local_io")
 
     async def write_tcp(self):
         pending_credit = 0
@@ -507,7 +568,7 @@ class Bridge:
                 pending_credit += len(data)
                 if self.queue.empty():
                     await self.writer.drain()
-                if pending_credit >= WINDOW // 4 or (self.queue.empty() and pending_credit > 0):
+                if pending_credit >= min(self.receive_window // 4, 131072) or (self.queue.empty() and pending_credit > 0):
                     self.receive_credit += pending_credit
                     self.channel.send(json.dumps({"op": "credit", "bytes": pending_credit}))
                     pending_credit = 0
@@ -544,6 +605,10 @@ class Link:
         self.desktop_started = False
         self.watchdog = None
         self._pacing_gate = None
+        self.nat_rebinds = 0
+        self._nat_guard_installed = False
+        self._cwnd_guard_installed = False
+        self._min_rtt_ms = None
         self.heartbeat = Heartbeat()
         self.marker_window, self.marker_messages = self.clock(), 0
         self.marker = self.pc.createDataChannel("rl-ready", negotiated=True, id=0, protocol=PROTOCOL)
@@ -571,6 +636,8 @@ class Link:
             self.ready.set()
             self.ready_at = self.clock()
             self.heartbeat = Heartbeat()
+            self._install_nat_rebind_guard()
+            self._install_desktop_cwnd_guard()
             if self.watchdog is None:
                 self.watchdog = asyncio.create_task(self.watch())
 
@@ -581,7 +648,7 @@ class Link:
                 if now - self.marker_window >= HEARTBEAT_INTERVAL:
                     self.marker_window, self.marker_messages = now, 0
                 self.marker_messages += 1
-                if self.marker_messages > 16 or self.marker.bufferedAmount > 4096:
+                if self.marker_messages > 32 or self.marker.bufferedAmount > 4096:
                     raise ValueError('心跳消息超过限制')
                 value = control(data)
                 if value == {'op': 'end'}:
@@ -589,7 +656,7 @@ class Link:
                     return
                 reply = self.heartbeat.receive(value)
                 if reply is not None:
-                    self.marker.send(json.dumps(reply))
+                    self._send_priority_marker(json.dumps(reply))
             except (ValueError, TypeError, KeyError):
                 asyncio.create_task(self.close('invalid_peer_heartbeat'))
 
@@ -614,9 +681,183 @@ class Link:
         if self.mode in DESKTOP_MODES:
             self.desktop_started = True
 
-    def stream_closed(self):
+    def stream_closed(self, reason=None):
         if self.mode in DESKTOP_MODES and self.desktop_started and not self.bridges and not self.closed:
-            asyncio.create_task(self.close())
+            asyncio.create_task(self.close(reason or 'local_stop'))
+
+    def _send_priority_marker(self, text):
+        """Send a small marker/heartbeat message ahead of queued bulk video chunks."""
+        sctp = getattr(self.pc, 'sctp', None)
+        queue = getattr(sctp, '_data_channel_queue', None)
+        if queue is not None and len(queue) > 0:
+            before = len(queue)
+            self.marker.send(text)
+            if len(queue) == before + 1 and queue[-1][0] is self.marker:
+                item = queue.pop()
+                # Preserve strict FIFO order among marker (stream 0) messages
+                # while jumping ahead of bulk video/data streams.
+                prefix = []
+                while queue and queue[0][0] is self.marker:
+                    prefix.append(queue.popleft())
+                queue.appendleft(item)
+                for prev in reversed(prefix):
+                    queue.appendleft(prev)
+            return
+        self.marker.send(text)
+
+    def _install_nat_rebind_guard(self):
+        """Adopt a peer's remapped UDP port on the same IP after STUN auth.
+
+        aioice verifies STUN USERNAME and HMAC-SHA1 MESSAGE-INTEGRITY (from the
+        Ed25519-signed SDP password) in request_received() before calling
+        check_incoming(). When a peer behind CGNAT/symmetric NAT rebinds its
+        source port mid-session, query_consent() uses nominate=False so aioice
+        otherwise keeps transmitting to the dead old port until timeout.
+        """
+        if getattr(self, '_nat_guard_installed', False):
+            return
+        sctp = getattr(self.pc, 'sctp', None)
+        dtls = getattr(sctp, 'transport', None)
+        ice_transport = getattr(dtls, 'transport', None)
+        connection = getattr(ice_transport, '_connection', None)
+        original = getattr(connection, 'check_incoming', None)
+        if not callable(original):
+            return
+        self._nat_guard_installed = True
+        link = self
+
+        def guarded_check_incoming(message, addr, protocol):
+            nominated = getattr(connection, '_nominated', {}).get(1)
+            if (
+                not link.closed
+                and nominated is not None
+                and protocol is nominated.protocol
+                and nominated.remote_candidate.type != 'relay'
+                and isinstance(addr, tuple)
+                and len(addr) >= 2
+                and addr[0] == nominated.remote_candidate.host
+                and addr[1] != nominated.remote_candidate.port
+            ):
+                nominated.remote_candidate.port = addr[1]
+                link.nat_rebinds += 1
+            return original(message, addr, protocol)
+
+        connection.check_incoming = guarded_check_incoming
+
+    def _desktop_cwnd_cap(self, sctp):
+        srtt = getattr(sctp, '_srtt', None)
+        srtt_ms = float(srtt) * 1000.0 if isinstance(srtt, (int, float)) and srtt > 0 else None
+        hb_rtt = getattr(self.heartbeat, 'last_rtt_ms', None)
+        hb_ms = float(hb_rtt) if isinstance(hb_rtt, (int, float)) and hb_rtt > 0 else None
+        samples = [v for v in (srtt_ms, hb_ms) if v is not None]
+        if not samples:
+            return DESKTOP_MAX_CWND
+        min_sample = min(samples)
+        prev_min = getattr(self, '_min_rtt_ms', None)
+        if prev_min is None or min_sample < prev_min:
+            self._min_rtt_ms = max(5.0, min_sample)
+        threshold = max(DESKTOP_CONGESTED_RTT_MS, self._min_rtt_ms * 3.0)
+        # Only tighten cwnd on real queueing congestion (sustained SRTT or
+        # elevated RTT with substantial data in flight), never on an idle Wi-Fi
+        # background scan spike.
+        congested_srtt = srtt_ms is not None and srtt_ms > threshold
+        congested_hb = (
+            hb_ms is not None
+            and hb_ms > threshold
+            and getattr(sctp, '_flight_size', 0) >= CHUNK
+        )
+        if congested_srtt or congested_hb:
+            return DESKTOP_CONGESTED_CWND
+        return DESKTOP_MAX_CWND
+
+    def _install_desktop_cwnd_guard(self):
+        """Bound SCTP congestion window and avoid per-chunk flush bubbles on desktop links.
+
+        1. Caps _cwnd to prevent 160+ KiB unpaced Wi-Fi bufferbloat spikes while
+           leaving enough window (96 KiB / 48 KiB congested) for smooth 3440x1440
+           desktop frames. Bulk lan/ssh links remain uncapped.
+        2. aiortc's _data_channel_flush only pops one 16 KiB message when
+           _outbound_queue is empty, which can stall a full RTT after _transmit
+           empties _outbound_queue. Immediately refilling when _outbound_queue
+           drains keeps multi-chunk frames pipelined smoothly within _cwnd.
+        """
+        if self.mode not in DESKTOP_MODES or getattr(self, '_cwnd_guard_installed', False):
+            return
+        sctp = getattr(self.pc, 'sctp', None)
+        original = getattr(sctp, '_transmit', None)
+        if sctp is None or not callable(original):
+            return
+        self._cwnd_guard_installed = True
+        self._min_rtt_ms = None
+        link = self
+        flush_scheduled = False
+
+        async def guarded_transmit():
+            nonlocal flush_scheduled
+            cap = link._desktop_cwnd_cap(sctp)
+            if getattr(sctp, '_cwnd', 0) > cap:
+                sctp._cwnd = cap
+            result = await original()
+            if (
+                not flush_scheduled
+                and not getattr(sctp, '_outbound_queue', None)
+                and getattr(sctp, '_data_channel_queue', None)
+                and getattr(sctp, '_flight_size', 0) < cap
+                and callable(getattr(sctp, '_data_channel_flush', None))
+            ):
+                flush_scheduled = True
+
+                async def refill():
+                    nonlocal flush_scheduled
+                    flush_scheduled = False
+                    if not link.closed:
+                        await sctp._data_channel_flush()
+
+                asyncio.ensure_future(refill())
+            return result
+
+        sctp._transmit = guarded_transmit
+
+    def _send_stun_probe(self):
+        """Send an authenticated STUN consent probe when heartbeats stall."""
+        sctp = getattr(self.pc, 'sctp', None)
+        dtls = getattr(sctp, 'transport', None)
+        ice_transport = getattr(dtls, 'transport', None)
+        connection = getattr(ice_transport, '_connection', None)
+        if connection is None:
+            return
+        pair = getattr(connection, '_nominated', {}).get(1)
+        if pair is None or pair.remote_candidate.type == 'relay':
+            return
+        remote_password = getattr(connection, 'remote_password', None)
+        if not remote_password:
+            return
+        with contextlib.suppress(Exception):
+            request = connection.build_request(pair, nominate=False)
+            request.add_message_integrity(remote_password.encode('utf8'))
+            pair.protocol.send_stun(request, pair.remote_addr)
+
+    def sctp_diagnostics(self):
+        sctp = getattr(self.pc, 'sctp', None)
+        if sctp is None:
+            return None
+        dtls = getattr(sctp, 'transport', None)
+        info = {
+            'state': getattr(sctp, 'state', None),
+            'cwnd': getattr(sctp, '_cwnd', None),
+            'flight_size': getattr(sctp, '_flight_size', None),
+            'rto': round(float(sctp._rto), 2) if getattr(sctp, '_rto', None) is not None else None,
+            't3_active': getattr(sctp, '_t3_handle', None) is not None,
+            'sent_queue': len(getattr(sctp, '_sent_queue', ())),
+            'outbound_queue': len(getattr(sctp, '_outbound_queue', ())),
+            'data_channel_queue': len(getattr(sctp, '_data_channel_queue', ())),
+            'nat_rebinds': getattr(self, 'nat_rebinds', 0),
+        }
+        if dtls is not None:
+            info['dtls_state'] = getattr(dtls, 'state', None)
+            info['dtls_tx_packets'] = getattr(dtls, '_RTCDtlsTransport__tx_packets', None)
+            info['dtls_rx_packets'] = getattr(dtls, '_RTCDtlsTransport__rx_packets', None)
+        return info
 
     async def watch(self):
         try:
@@ -639,7 +880,10 @@ class Link:
                 if self.marker.readyState != 'open':
                     await self.close('peer_marker_not_open')
                     return
-                self.marker.send(json.dumps(self.heartbeat.ping()))
+                if self.clock() - self.heartbeat.last_reply >= HEARTBEAT_INTERVAL * 2:
+                    self._send_stun_probe()
+                if self.marker.bufferedAmount < 512:
+                    self._send_priority_marker(json.dumps(self.heartbeat.ping()))
                 await asyncio.sleep(HEARTBEAT_INTERVAL)
         except asyncio.CancelledError:
             pass
@@ -667,7 +911,11 @@ class Link:
 
     async def offer(self):
         await self.pc.setLocalDescription(await self.pc.createOffer())
-        sdp = traversal_description(self.pc.localDescription.sdp,
+        local_sdp = self.pc.localDescription.sdp
+        ips = sdp_srflx_ips(local_sdp)
+        if ips:
+            self.engine.local_srflx_ips = ips
+        sdp = traversal_description(local_sdp,
                                     getattr(self.engine.agent, 'nat_prediction_window', 0))
         await self._upload_signal("offer", sdp)
 
@@ -675,7 +923,11 @@ class Link:
         from aiortc import RTCSessionDescription
         verify_description(description, self.peer_key, self.lease, "offer")
         sdp = dense_srflx_description(
-            reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None)),
+            reachable_description(
+                description['sdp'],
+                getattr(self.engine.agent, 'peer_host_network', None),
+                getattr(self.engine, 'local_srflx_ips', None),
+            ),
             getattr(self.engine.agent, 'nat_prediction_window', 0))
         gate = None
         if sdp_nat_remapped(sdp):
@@ -694,6 +946,9 @@ class Link:
             if token is not None:
                 _ICE_PACING_GATE.reset(token)
         local_sdp = self.pc.localDescription.sdp
+        ips = sdp_srflx_ips(local_sdp)
+        if ips:
+            self.engine.local_srflx_ips = ips
         answer_sdp = traversal_description(local_sdp,
                                            getattr(self.engine.agent, 'nat_prediction_window', 0))
         try:
@@ -708,8 +963,14 @@ class Link:
     async def remote_answer(self, description):
         from aiortc import RTCSessionDescription
         verify_description(description, self.peer_key, self.lease, "answer")
+        local_ips = sdp_srflx_ips(self.pc.localDescription.sdp) if self.pc.localDescription else set()
+        local_ips = local_ips or getattr(self.engine, 'local_srflx_ips', None)
         sdp = dense_srflx_description(
-            reachable_description(description['sdp'], getattr(self.engine.agent, 'peer_host_network', None)),
+            reachable_description(
+                description['sdp'],
+                getattr(self.engine.agent, 'peer_host_network', None),
+                local_ips,
+            ),
             getattr(self.engine.agent, 'nat_prediction_window', 0))
         await self.pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="answer"))
 
@@ -729,9 +990,13 @@ class Link:
                 "local_type": local.type, "remote_type": remote.type}
 
     def udp_diagnostics(self):
-        if self.pc.sctp is None:
+        sctp = getattr(self.pc, 'sctp', None)
+        dtls = getattr(sctp, 'transport', None)
+        ice_transport = getattr(dtls, 'transport', None)
+        connection = getattr(ice_transport, '_connection', None)
+        protocols = getattr(connection, '_protocols', None)
+        if not protocols:
             return []
-        protocols = self.pc.sctp.transport.transport._connection._protocols
         return [dict(getattr(protocol, '_rl_diagnostics', {})) for protocol in protocols]
 
     async def open_stream(self, sock, address):
@@ -770,7 +1035,9 @@ class Link:
             'marker_buffered_bytes': self.marker.bufferedAmount,
             'sent_bytes': self.sent, 'received_bytes': self.received,
             'connection_state': self.pc.connectionState,
-            'ice_state': getattr(self.pc, 'iceConnectionState', None)}
+            'ice_state': getattr(self.pc, 'iceConnectionState', None),
+            'sctp_diagnostics': self.sctp_diagnostics(),
+            'udp_diagnostics': self.udp_diagnostics()}
         history(self.engine.agent).record(self.lease,
             self.engine.agent.last_connection_close | {'incoming': self.incoming})
         # Remove live state before any await/network cleanup. Poll must never
@@ -1099,6 +1366,7 @@ class Engine:
                  'ice_offerer': link.offerer,
                  "desktop_active": link.mode in DESKTOP_MODES and any(
                      bridge.ready.is_set() and not bridge.closed for bridge in link.bridges),
+                 "sctp_diagnostics": link.sctp_diagnostics(),
                  "udp_diagnostics": link.udp_diagnostics()}
                 for link in list(self.links.values())]
 

@@ -2149,6 +2149,8 @@ impl DesktopApp {
         ui.horizontal(|ui| {
             let status = self.remote_status.as_ref();
             let paused = status.is_some_and(|s| s.lan_state == "paused");
+            let needs_helper = status.is_some_and(|s| s.lan_state == "helper_required");
+            let connect_action = paused || needs_helper;
             let selected = status.is_some_and(|s| s.lan_selected_target.is_some() || s.lan_active);
             let actionable = self.session.is_some() && selected;
             // Reserve the action's hit area even with a long device name or
@@ -2169,12 +2171,14 @@ impl DesktopApp {
                 let working = self.lan_toggle_working();
                 let response = components::secondary_action(
                     ui,
-                    if paused {
+                    if needs_helper {
+                        "授权并连接"
+                    } else if paused {
                         "连接已选内网"
                     } else {
                         "断开内网"
                     },
-                    if working.unwrap_or(paused) {
+                    if working.unwrap_or(connect_action) {
                         "正在连接…"
                     } else {
                         "正在断开…"
@@ -2185,7 +2189,7 @@ impl DesktopApp {
                 self.track("lan-toggle", &response);
                 if response.clicked() {
                     self.start(
-                        if paused {
+                        if connect_action {
                             Job::RemoteResumeLan
                         } else {
                             Job::RemoteDisconnectLan

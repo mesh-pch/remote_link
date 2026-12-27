@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from identity import Identity, PeerPins, networks, destination, verify_description
-from p2p import Bridge, CHUNK, WINDOW, control, stun_binding
+from p2p import Bridge, CHUNK, WINDOW, MAX_WINDOW, control, stun_binding
 from fixtures import SDP
 
 
@@ -193,6 +193,36 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.queue.qsize(), 1000)
         bridge.close()
 
+    async def test_window_negotiation_supports_upgraded_and_legacy_peers_and_rejects_oversize(self):
+        # Upgraded peer agrees on MAX_WINDOW while retaining credit == WINDOW wire compat.
+        link = SimpleNamespace(sent=0, received=0, bridges=set())
+        channel = FakeChannel()
+        bridge = Bridge(link, channel, outgoing=True)
+        link.bridges.add(bridge)
+        channel.handlers["message"](json.dumps({"op": "ready", "credit": WINDOW, "window": MAX_WINDOW}))
+        self.assertFalse(bridge.closed)
+        self.assertEqual((bridge.credit, bridge.receive_credit, bridge.send_window),
+                         (MAX_WINDOW, MAX_WINDOW, MAX_WINDOW))
+        bridge.close()
+
+        # Legacy peer without "window" field stays on legacy WINDOW.
+        channel = FakeChannel()
+        bridge = Bridge(link, channel, outgoing=True)
+        link.bridges.add(bridge)
+        channel.handlers["message"](json.dumps({"op": "ready", "credit": WINDOW}))
+        self.assertFalse(bridge.closed)
+        self.assertEqual((bridge.credit, bridge.receive_credit, bridge.send_window),
+                         (WINDOW, WINDOW, WINDOW))
+        bridge.close()
+
+        # Out-of-range or malformed window values fail closed.
+        for bad in (WINDOW - 1, MAX_WINDOW + 1, True, "1048576"):
+            channel = FakeChannel()
+            bridge = Bridge(link, channel, outgoing=True)
+            link.bridges.add(bridge)
+            channel.handlers["message"](json.dumps({"op": "ready", "credit": WINDOW, "window": bad}))
+            self.assertTrue(bridge.closed)
+
     async def test_tcp_half_close_keeps_response_and_credit_flow_without_truncation(self):
         # Unix socket pairs, not TCP listeners or a real P2P integration test.
         source, back_source = socket.socketpair()
@@ -268,6 +298,167 @@ class StunTests(unittest.TestCase):
         for value in [b"bytes", "[]", "{}" + " " * 1024]:
             with self.assertRaises(ValueError):
                 control(value)
+
+
+class ResilienceTests(unittest.TestCase):
+    def test_priority_marker_jumps_ahead_of_bulk_video_while_keeping_marker_fifo(self):
+        from collections import deque
+        from p2p import Link
+
+        marker = SimpleNamespace(label="rl-ready")
+        video = SimpleNamespace(label="rl-tcp-1")
+        queue = deque([(video, 53, b"frame1"), (video, 53, b"frame2")])
+
+        def send(text):
+            queue.append((marker, 51, text.encode("utf8")))
+
+        marker.send = send
+        link = object.__new__(Link)
+        link.marker = marker
+        link.pc = SimpleNamespace(sctp=SimpleNamespace(_data_channel_queue=queue))
+
+        link._send_priority_marker('{"op":"ping","n":1}')
+        link._send_priority_marker('{"op":"ping","n":2}')
+        self.assertEqual(
+            [(ch.label, data) for ch, _, data in queue],
+            [
+                ("rl-ready", b'{"op":"ping","n":1}'),
+                ("rl-ready", b'{"op":"ping","n":2}'),
+                ("rl-tcp-1", b"frame1"),
+                ("rl-tcp-1", b"frame2"),
+            ],
+        )
+
+    def test_nat_rebind_guard_updates_same_ip_port_and_rejects_other_ip_or_relay(self):
+        from p2p import Link
+
+        proto = object()
+        other_proto = object()
+        cand = SimpleNamespace(host="203.0.113.42", port=2434, type="srflx")
+        pair = SimpleNamespace(protocol=proto, remote_candidate=cand)
+        calls = []
+
+        def orig_check(msg, addr, p):
+            calls.append((addr, p))
+
+        conn = SimpleNamespace(_nominated={1: pair}, check_incoming=orig_check)
+        link = object.__new__(Link)
+        link.closed = False
+        link.nat_rebinds = 0
+        link._nat_guard_installed = False
+        link.pc = SimpleNamespace(
+            sctp=SimpleNamespace(
+                transport=SimpleNamespace(transport=SimpleNamespace(_connection=conn))
+            )
+        )
+        link._install_nat_rebind_guard()
+
+        # Different IP must never be adopted.
+        conn.check_incoming("m", ("198.51.100.9", 5555), proto)
+        self.assertEqual(cand.port, 2434)
+        self.assertEqual(link.nat_rebinds, 0)
+
+        # Different protocol must never be adopted.
+        conn.check_incoming("m", ("203.0.113.42", 5555), other_proto)
+        self.assertEqual(cand.port, 2434)
+        self.assertEqual(link.nat_rebinds, 0)
+
+        # Authenticated STUN from remapped port on the exact same peer IP is adopted.
+        conn.check_incoming("m", ("203.0.113.42", 5555), proto)
+        self.assertEqual(cand.port, 5555)
+        self.assertEqual(link.nat_rebinds, 1)
+
+        # Relay pairs are never updated.
+        cand.type = "relay"
+        conn.check_incoming("m", ("203.0.113.42", 6666), proto)
+        self.assertEqual(cand.port, 5555)
+        self.assertEqual(link.nat_rebinds, 1)
+        self.assertEqual(len(calls), 4)
+
+    def test_desktop_cwnd_guard_caps_desktop_bursts_and_leaves_lan_uncapped(self):
+        from p2p import Link, DESKTOP_MAX_CWND, DESKTOP_CONGESTED_CWND
+
+        async def run():
+            transmitted = []
+            flushed = []
+
+            async def orig_transmit():
+                transmitted.append(sctp._cwnd)
+
+            async def fake_flush():
+                flushed.append(True)
+                sctp._data_channel_queue.clear()
+
+            sctp = SimpleNamespace(
+                _cwnd=160000,
+                _srtt=0.010,
+                _flight_size=0,
+                _outbound_queue=[],
+                _data_channel_queue=[("ch", 53, b"x")],
+                _data_channel_flush=fake_flush,
+                _transmit=orig_transmit,
+            )
+            link = object.__new__(Link)
+            link.mode = "desktop"
+            link.closed = False
+            link._cwnd_guard_installed = False
+            link._min_rtt_ms = None
+            link.heartbeat = SimpleNamespace(last_rtt_ms=10.0)
+            link.pc = SimpleNamespace(sctp=sctp)
+            link._install_desktop_cwnd_guard()
+
+            # Normal 10ms RTT clamps cwnd to DESKTOP_MAX_CWND (96 KiB) and refills drained queue.
+            await sctp._transmit()
+            await asyncio.sleep(0)
+            self.assertEqual(transmitted[-1], DESKTOP_MAX_CWND)
+            self.assertEqual(len(flushed), 1)
+
+            # Idle heartbeat spike (flight_size == 0) must NOT over-throttle cwnd.
+            sctp._cwnd = 120000
+            link.heartbeat.last_rtt_ms = 220.0
+            await sctp._transmit()
+            self.assertEqual(transmitted[-1], DESKTOP_MAX_CWND)
+
+            # Real queueing congestion (SRTT > 100ms and > 3x baseline) tightens to DESKTOP_CONGESTED_CWND.
+            sctp._cwnd = 120000
+            sctp._srtt = 0.150
+            await sctp._transmit()
+            self.assertEqual(transmitted[-1], DESKTOP_CONGESTED_CWND)
+
+            # High baseline WAN (120ms) keeps DESKTOP_MAX_CWND unless RTT inflates > 3x baseline.
+            wan_transmitted = []
+
+            async def orig_wan_transmit():
+                wan_transmitted.append(wan_sctp._cwnd)
+
+            wan_sctp = SimpleNamespace(_cwnd=160000, _srtt=0.120, _flight_size=0, _transmit=orig_wan_transmit)
+            wan_link = object.__new__(Link)
+            wan_link.mode = "desktop-view"
+            wan_link._cwnd_guard_installed = False
+            wan_link._min_rtt_ms = None
+            wan_link.heartbeat = SimpleNamespace(last_rtt_ms=120.0)
+            wan_link.pc = SimpleNamespace(sctp=wan_sctp)
+            wan_link._install_desktop_cwnd_guard()
+            await wan_sctp._transmit()
+            self.assertEqual(wan_transmitted[-1], DESKTOP_MAX_CWND)
+            wan_sctp._cwnd = 160000
+            wan_sctp._srtt = 0.400
+            await wan_sctp._transmit()
+            self.assertEqual(wan_transmitted[-1], DESKTOP_CONGESTED_CWND)
+
+            # Bulk LAN link is never wrapped or capped.
+            lan_sctp = SimpleNamespace(_cwnd=200000, _srtt=0.010, _transmit=orig_transmit)
+            lan_link = object.__new__(Link)
+            lan_link.mode = "lan"
+            lan_link._cwnd_guard_installed = False
+            lan_link._min_rtt_ms = None
+            lan_link.heartbeat = SimpleNamespace(last_rtt_ms=10.0)
+            lan_link.pc = SimpleNamespace(sctp=lan_sctp)
+            lan_link._install_desktop_cwnd_guard()
+            self.assertFalse(lan_link._cwnd_guard_installed)
+            self.assertIs(lan_sctp._transmit, orig_transmit)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

@@ -2958,6 +2958,22 @@ fn lan_radio_switch_can_be_cancelled_and_uses_existing_single_target_job() -> Re
 }
 
 #[test]
+fn lan_helper_required_offers_authorize_and_resume_instead_of_disconnect() -> Result<()> {
+    let mut h = lan_selection_harness()?;
+    let status = h.app.remote_status.as_mut().unwrap();
+    status.lan_active = false;
+    status.lan_state = "helper_required".into();
+    status.lan_connected_target = None;
+    let (_sender, receiver) = mpsc::channel();
+    h.app.pending = Some(receiver);
+    h.app.pending_background = true;
+    h.click("lan-toggle");
+    assert!(matches!(h.app.queued, Some(Job::RemoteResumeLan)));
+    assert_eq!(h.app.lan_toggle_working(), Some(true));
+    Ok(())
+}
+
+#[test]
 fn failed_lan_radio_switch_keeps_the_acknowledged_selection() -> Result<()> {
     let mut h = lan_selection_harness()?;
     let (sender, receiver) = mpsc::channel();

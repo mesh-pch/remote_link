@@ -43,6 +43,103 @@ from desktop_notifications import Notifications
 ACCOUNT_RENEW_BEFORE = 3600  # One hour to retry before the eight-hour hard expiry.
 ACCOUNT_RETRY_SECONDS = 30
 
+def _local_display_socket(display, allow_root=True):
+    if not isinstance(display, str) or not re.fullmatch(r':[0-9]{1,5}(?:\.[0-9]{1,3})?', display):
+        return None
+    number = display[1:].split('.', 1)[0]
+    path = Path('/tmp/.X11-unix') / f'X{number}'
+    try:
+        info = path.lstat()
+        allowed = (0, os.getuid()) if allow_root else (os.getuid(),)
+        return path if stat.S_ISSOCK(info.st_mode) and info.st_uid in allowed else None
+    except OSError:
+        return None
+
+
+def _safe_xauthority(path_value):
+    if not isinstance(path_value, str) or not path_value:
+        return None
+    candidate = Path(path_value)
+    if not candidate.is_absolute():
+        return None
+    try:
+        info = candidate.lstat()
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode) and \
+                info.st_uid == os.getuid() and not info.st_mode & 0o022:
+            return str(candidate)
+    except OSError:
+        pass
+    return None
+
+
+def _systemd_user_x11_env():
+    try:
+        result = subprocess.run(
+            ['systemctl', '--user', 'show-environment'],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if result.returncode != 0:
+        return {}
+    found = {}
+    for line in result.stdout.splitlines():
+        if '=' in line:
+            key, value = line.split('=', 1)
+            if key in ('DISPLAY', 'XAUTHORITY'):
+                found[key] = value
+    return found
+
+
+def _unique_owned_x11_display():
+    directory = Path('/tmp/.X11-unix')
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return None
+    uid = os.getuid()
+    owned = []
+    for entry in entries:
+        if not re.fullmatch(r'X[0-9]{1,5}', entry.name):
+            continue
+        try:
+            info = entry.lstat()
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                owned.append(':' + entry.name[1:])
+        except OSError:
+            continue
+    return owned[0] if len(owned) == 1 else None
+
+
+def resolve_x11_environment(configuration, environment=None):
+    """Resolve this user's live local X11 DISPLAY/XAUTHORITY.
+
+    Ubuntu GDM can alternate a user's X11 display between :0 and :1 across
+    reboots. If config.json holds a stale display socket, recover cleanly from
+    the current session environment or this user's unique owned X11 socket
+    without ever crossing into another user's display.
+    """
+    env = os.environ if environment is None else environment
+    configured_display = configuration.get('display', '') if isinstance(configuration, dict) else ''
+    configured_auth = configuration.get('xauthority', '') if isinstance(configuration, dict) else ''
+    if _local_display_socket(configured_display) is not None:
+        auth = _safe_xauthority(configured_auth) or _safe_xauthority(env.get('XAUTHORITY', '')) or configured_auth
+        return configured_display, auth
+    live_display = env.get('DISPLAY', '')
+    live_auth = _safe_xauthority(env.get('XAUTHORITY', ''))
+    if _local_display_socket(live_display) is not None:
+        return live_display, live_auth or _safe_xauthority(configured_auth) or configured_auth
+    systemd_env = _systemd_user_x11_env()
+    sd_display = systemd_env.get('DISPLAY', '')
+    sd_auth = _safe_xauthority(systemd_env.get('XAUTHORITY', ''))
+    if _local_display_socket(sd_display) is not None:
+        return sd_display, sd_auth or live_auth or _safe_xauthority(configured_auth) or configured_auth
+    unique_display = _unique_owned_x11_display()
+    if unique_display is not None:
+        return unique_display, sd_auth or live_auth or _safe_xauthority(configured_auth) or configured_auth
+    return configured_display, configured_auth
+
+
 def verify_native_peer(binary, peer_pid, peer_uid):
     require(peer_uid == os.getuid() and type(peer_pid) is int and peer_pid > 0,
             '拒绝其他用户的登录恢复', 403)
@@ -296,8 +393,33 @@ class RealAgent(Agent):
             return {'ok': True}
         return super().disconnect_lan(release)
 
+    def _helper_running(self):
+        try:
+            path = self.helper_path()
+            metadata = path.lstat()
+            if not (stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == os.getuid() and
+                    not metadata.st_mode & 0o077):
+                return False
+            self.net_request({'op': 'status'})
+            return True
+        except (OSError, ValueError, Denied):
+            return False
+
+    @staticmethod
+    def _helper_install_error(returncode, stderr_text):
+        text = stderr_text or ''
+        if '已有内网助手属于其他设备或授权服务器，拒绝覆盖身份' in text:
+            return (409, '检测到旧安装残留的内网助手，拒绝覆盖身份；请先清理旧助手配置后重试')
+        if '同名服务不是当前设备的临时内网助手' in text or '存在同名服务但安装不完整' in text:
+            return (409, '检测到异常的同名内网助手服务，请先清理后再重试')
+        if '本机设备身份不匹配' in text or '请先启动新版客户端完成 TLS 设备登记' in text:
+            return (409, '本机设备身份尚未就绪，请重新登录后再开启内网访问')
+        if returncode in (126, 127):
+            return (403, '未完成系统密码授权，内网访问未开启')
+        return (503, '内网权限助手启动失败，请确认本机图形授权正常后重试')
+
     def ensure_helper_installed(self):
-        if self.helper_path().is_socket():
+        if self._helper_running():
             return
         fixture = getattr(self, 'fixture', None)
         cfg = getattr(self, 'configuration', None)
@@ -308,23 +430,53 @@ class RealAgent(Agent):
         if not Path('/usr/bin/pkexec').is_file() or not agent_bin.is_file():
             return
         env = os.environ.copy()
-        env['DISPLAY'] = cfg['display']
-        if cfg.get('xauthority'):
-            env['XAUTHORITY'] = cfg['xauthority']
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(
+        display, xauthority = resolve_x11_environment(cfg, env)
+        if not display:
+            return
+        env['DISPLAY'] = display
+        if xauthority:
+            env['XAUTHORITY'] = xauthority
+        try:
+            result = subprocess.run(
                 ['/usr/bin/pkexec', 'env', f'SUDO_UID={os.getuid()}', str(agent_bin), '--install-net-helper', str(bundle)],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=60, check=False,
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=60, check=False,
             )
+        except subprocess.TimeoutExpired:
+            raise Denied(504, '系统密码授权超时，请重试') from None
+        except OSError:
+            raise Denied(503, '无法调用系统授权弹窗，请检查 pkexec 环境') from None
+        if result.returncode != 0:
+            code, message = self._helper_install_error(result.returncode, result.stderr)
+            raise Denied(code, message)
+        if not self._helper_running():
+            raise Denied(503, '内网权限助手未就绪，请稍后重试')
 
     def select_lan_target(self, token, device_id):
-        self.ensure_helper_installed()
-        return super().select_lan_target(token, device_id)
+        result = super().select_lan_target(token, device_id)
+        try:
+            self.ensure_helper_installed()
+        except Denied:
+            with self.session_lock:
+                self.auto_state = 'helper_required'
+            raise
+        with self.session_lock:
+            self.auto_next = 0
+        self.auto_tick()
+        return result
 
     def resume_lan(self):
-        self.ensure_helper_installed()
-        return super().resume_lan()
+        result = super().resume_lan()
+        try:
+            self.ensure_helper_installed()
+        except Denied:
+            with self.session_lock:
+                self.auto_state = 'helper_required'
+            raise
+        with self.session_lock:
+            self.auto_next = 0
+        self.auto_tick()
+        return result
 
     def connect_lan(self, grant, auto_session=None):
         require(self.helper_path().is_socket(), '需要一次安装独立的系统内网权限助手', 501)
@@ -640,8 +792,9 @@ StrictModes yes
             path.unlink()
         tools = self.fixture / self.configuration['tools']
         environment = os.environ.copy()
-        environment['DISPLAY'] = self.configuration['display']
-        environment['XAUTHORITY'] = self.configuration['xauthority']
+        display, xauthority = resolve_x11_environment(self.configuration, environment)
+        environment['DISPLAY'] = display
+        environment['XAUTHORITY'] = xauthority
         environment['LD_LIBRARY_PATH'] = str(tools / 'usr/lib/x86_64-linux-gnu')
         capture = self.fixture.parent / 'bin/remote-link-capture'
         require(capture.is_file() and not capture.is_symlink() and os.access(capture, os.X_OK),
@@ -1018,8 +1171,9 @@ StrictModes yes
             return {'ok': True, 'key_login': True, 'executed_on': result.stdout.decode().splitlines()[-1]}
         if op == 'probe-start':
             environment = os.environ.copy()
-            environment['DISPLAY'] = self.configuration['display']
-            environment['XAUTHORITY'] = self.configuration['xauthority']
+            display, xauthority = resolve_x11_environment(self.configuration, environment)
+            environment['DISPLAY'] = display
+            environment['XAUTHORITY'] = xauthority
             if not getattr(self, 'probe_child', None) or self.probe_child.poll() is not None:
                 argv = [sys.executable, '--probe', str(self.state)] if getattr(sys, 'frozen', False) else \
                     [sys.executable, str(Path(__file__).with_name('probe_window.py')), str(self.state)]
